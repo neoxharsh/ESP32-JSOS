@@ -79,6 +79,7 @@ static const char *TAG = "js_display";
 
 static spi_device_handle_t spi = NULL;
 static bool display_ready = false;
+static volatile bool s_bus_active = true;   /* false while the SD card owns SPI2 */
 static uint8_t madctl = MADCTL_BGR;  /* 0x08: BGR only — panel native orientation is correct (see header) */
 
 /* Framebuffer (RGB565) in PSRAM + internal-RAM DMA bounce buffer */
@@ -390,7 +391,10 @@ void js_display_hw_init(void)
  * is fine — proven in the working driver's fill path). */
 void js_display_hw_flush(void)
 {
-    if (!display_ready || !g_fb || !g_dma_buf) return;
+    /* Bus handover (SD card) pauses the panel: the ILI9342 keeps showing
+     * the last frame, so skipping the SPI transfer is safe. The framebuffer
+     * stays live, so unmounting resumes from a consistent image. */
+    if (!display_ready || !g_fb || !g_dma_buf || !s_bus_active) return;
 
     set_address_window(0, 0, DISP_W - 1, DISP_H - 1);
     for (int y = 0; y < DISP_H; y += FLUSH_CHUNK_LINES) {
@@ -408,6 +412,40 @@ static inline void fb_set_pixel(int x, int y, uint16_t color)
 
 int js_display_width(void)  { return DISP_W; }
 int js_display_height(void) { return DISP_H; }
+
+/* ------------------------------------------------------------------ */
+/* SPI bus handover — used by js_sd.c while the microSD owns SPI2.     */
+/* The Fire's LCD and SD slot share SCK/MOSI (18/23); only one driver  */
+/* can own the bus at a time.                                          */
+/* ------------------------------------------------------------------ */
+
+void js_display_bus_release(void)
+{
+    if (!s_bus_active) return;
+    if (spi) {
+        spi_bus_remove_device(spi);
+        spi = NULL;
+    }
+    spi_bus_free(SPI_HOST);
+    s_bus_active = false;
+    ESP_LOGW(TAG, "SPI bus released (SD handover) — display paused");
+}
+
+void js_display_bus_reinit(void)
+{
+    if (s_bus_active) return;
+    if (!init_spi()) {
+        ESP_LOGE(TAG, "display bus re-init FAILED — display stays paused");
+        return;
+    }
+    s_bus_active = true;
+    ESP_LOGI(TAG, "SPI bus restored — display resumed");
+}
+
+bool js_display_bus_is_active(void)
+{
+    return s_bus_active;
+}
 
 /* ---- JS drawing bindings (draw into the framebuffer) ---- */
 

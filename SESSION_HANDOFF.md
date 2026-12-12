@@ -1,9 +1,79 @@
 # SESSION HANDOFF — M5Stack QuickJS OS (M5OS)
 
-**Date:** Dec 12, 2026 (session 3, end of day)
+**Date:** Dec 12, 2026 (session 4 — feature batch v17)
 **Purpose:** everything a fresh session needs to continue. Permanent docs:
 `PROJECT_TRANSFER_FINAL.md` (hardware map, JS API, fix log §4A–4K). This file
 = transient state + gotchas + next steps.
+
+---
+
+## ⚡ v17 FEATURE BATCH (Dec 12 evening — code complete, build/flash pending)
+
+User-requested batch, ALL code written this session (commit c1cc082 = the
+known-good 28-app state; v17 sits on top, uncommitted until device-verified):
+
+| Module | What it does |
+|---|---|
+| js_watchdog.c | JS loop silent 45 s → auto-reboot (freeze insurance) |
+| js_settings.c | /storage/settings.json + JS `settings.*` + web API (bootApp kiosk, autoNtp, ntpServer, volume, ledBrightness, weather*) |
+| js_mdns.c | custom mDNS: **m5fire.local** → STA IP (this IDF has NO mdns component) |
+| js_ota.c + partitions.csv | **OTA**: otadata@0x510000, ota_0@0x520000, ota_1@0x7A0000 (2.5 MB each). factory+storage KEEP ADDRESSES → existing data survives. POST /api/ota streams+verifies+switches; GET /api/firmware/backup = download running image |
+| js_repl.c | **TCP REPL port 3333** (`nc IP 3333`): server task ferries bytes, `js_repl_poll()` in app_loop does the JS_Eval (QuickJS single-threaded); console.log captured into results |
+| js_mqtt.c | MQTT (IDF component): event handler queues msgs → JS drains via `mqtt.poll()` in loop |
+| js_sd.c | **microSD** (CS=4, SCK=18, MISO=19, MOSI=23 — shares SCK/MOSI with LCD!): bus handover — `sd.mount()` releases LCD bus (display PAUSED, panel holds frame), `sd.unmount()` restores. File ops need mount |
+| js_temp.c | ESP32 die temp (`temp.read()` °C, esp_driver_tsens) |
+| js_fs.c | `fs.readText/writeText/appendText/exists/remove/size/list/mkdir` (rel → /storage, abs passes through) |
+| js_logbuf.c | esp_log hook → 64-line ring → GET /api/logs (web live console) |
+| js_net.c REWRITE | esp_http_client backend → **HTTPS works** (weather!), `net.post`, `net.getJSON`; get() shape unchanged. No CA verification (public APIs only) |
+| js_audio.c | **WAV recorder** (`audio.recordStart/Stop/recording/recordLevel/recordInfo`; 8-bit PCM mono, adaptive batch pacing) + **playWav** (8/16-bit PCM mono); micRead/micLevel → -1 while recording |
+| js_neopixel.c | mutex + `js_np_web_set/off` (web LED control from httpd; lazy-inits bar) |
+| js_time.c | NTP core extracted + `js_time_auto_sync()` (GOT_IP hook, settings-gated, 6 h re-sync) |
+| js_wifi.c | GOT_IP → mdns update + auto-NTP; DISCONNECTED → mdns offline; `js_wifi_get_ip()` |
+| js_display.c | `js_display_bus_release/reinit/is_active` + flush guard (SD handover) |
+| js_transfer.c | 11 new endpoints (download/rename/mkdir/logs/settings×2/sys/cmd/ota×2/backup); handlers 16→28 |
+| web_ui.h REWRITE | tabs: Files (+download/rename/mkdir) · Config (wifi+settings) · Device (status/sys/LED/tone/reboot) · Logs (tail) · OTA (upload+progress+backup) |
+| apps | **rgbtest.js** (color-order diagnostic — user reports bar colors), **weather.js** (Vadodara Open-Meteo + cache), **webshow.js** (random quotes/facts slideshow), **wavrec.js** (recorder UI); **main.js**: live HH:MM:SS menu clock, 32 apps, bootApp kiosk |
+| HALL SENSOR | **SKIPPED** — regs exist (RTC_IO_XPD_HALL) but IDF has no readout path; BMM150 mag covers magnets better |
+
+**v17 deploy** (storage survives — wifi.json intact — NO re-bootstrap):
+1. `/tmp/opencode/flash_v17.sh` (dynamic chunks + per-chunk retry + full verify)
+2. wait ~60 s → device auto-connects (192.168.0.239 or rescan)
+3. `/tmp/opencode/deploy_v17.sh [IP]` — verifies v17 endpoints, uploads
+   main.js + rgbtest/weather/webshow/wavrec, reboots
+4. Test matrix: /api/sys (temp+partition=factory) · /api/ota/status
+   (next=ota_0) · http://m5fire.local · REPL · web tabs · rgbtest (USER
+   reports colors → fix GRB if needed) · weather (TLS RAM watch!) · wavrec ·
+   **OTA end-to-end** (upload same bin → boots ota_0) · sd.mount() w/ card
+
+**Risk watch**: TLS internal-RAM (weather fetch ~50 KB transient — graceful
+error if OOM; fallback = shrink CONFIG_MBEDTLS_SSL_MAX_CONTENT_LEN);
+first-boot partition migration (factory still boots — otadata blank);
+MQTT/tsens/sdspi component additions (binary grows ~150-250 KB).
+
+**Post-flash fixes (Dec 12 evening)**:
+- weather.js upload hung the device mid-write (0-byte file left; flaky
+  flash chip, G18 pattern) — device self-recovered via reboot; re-upload
+  succeeded instantly. webshow/wavrec had actually completed despite curl
+  timeouts (verify file SIZES via /api/list, don't trust curl exit codes).
+- **mDNS response bugs (fixed, build_v17b)**: (1) send_answer's QNAME scan
+  advanced `i++` per byte instead of skipping label data (`i += 1+len`),
+  so it read character bytes as length bytes — 'm' (0x6D & 0xC0 = 0x40)
+  tripped the compression-pointer check → truncated name. (2) IP was
+  byte-reversed: inet_addr() already returns NETWORK order; the >>24/>>16
+  shifts double-reversed it on little-endian. Diagnosed by hexdumping the
+  wire response + replicating the C algorithm in Python (matched
+  byte-for-byte). Fix verified in Python before rebuild: valid 46-byte
+  answer, name + IP assertions pass. NOTE: parse_qname was already correct
+  (it skips label data properly) — only send_answer's inline scan was buggy.
+  **ON-DEVICE VERIFIED (build_v17b): raw query → 46-byte answer,
+  id echoed, type=A, ttl=120 → 192.168.0.239. PASS.**
+- Laptop note: avahi-daemon is DISABLED on the dev laptop → .local names
+  won't resolve HERE; test mDNS with the raw-socket Python query instead
+  (send to 224.0.0.251:5353, parse the answer). Phones/Windows resolve it.
+- OTA test caveat: /api/firmware/backup streams the FULL 3MB partition
+  (esptool-restore image) — too big for the 2.5MB OTA slots; the OTA test
+  uploads build/m5stack-quickjs.bin (1.77MB) instead. Backup download is
+  verified by size only.
 
 ---
 

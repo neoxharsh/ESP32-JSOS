@@ -1,5 +1,12 @@
 /*
  * M5Stack QuickJS OS — network client helpers (see js_net.h)
+ *
+ * Rebuilt Dec 12 on esp_http_client: adds HTTPS (mbedTLS) so JSON APIs
+ * like Open-Meteo are reachable, plus POST and a getJSON convenience.
+ * net.get()'s result shape is unchanged for existing apps.
+ *
+ * Note: server certificates are NOT verified (no CA bundle on this build) —
+ * fine for public JSON APIs on a hobby device; don't send secrets over it.
  */
 
 #include <string.h>
@@ -15,6 +22,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
@@ -27,40 +35,11 @@
 
 static const char *TAG = "js-net";
 
-#define BODY_CAP 8192
+#define BODY_CAP 16384          /* max response body bytes */
+#define TIMEOUT_DEF 5000
+#define TIMEOUT_MAX 20000       /* keep under the 45 s freeze watchdog */
 
-/* Split "http://host[:port]/path" into parts. Returns false on garbage.
- * scheme must be http (https/TLS is not supported). */
-static bool parse_url(const char *url, char *host, size_t hostsZ,
-                      int *port, char *path, size_t pathsz)
-{
-    const char *p = url;
-    if (!strncasecmp(p, "http://", 7)) p += 7;
-    else if (!strncasecmp(p, "https://", 8)) {
-        ESP_LOGE(TAG, "https not supported (no TLS)");
-        return false;
-    }
-    const char *slash = strchr(p, '/');
-    const char *colon = strchr(p, ':');
-    const char *hostEnd = p + strlen(p);
-    if (slash && (!colon || slash < colon)) hostEnd = slash;
-    if (colon && (!slash || colon < slash)) hostEnd = colon;
-
-    size_t hl = (size_t)(hostEnd - p);
-    if (hl == 0 || hl >= hostsZ) return false;
-    memcpy(host, p, hl);
-    host[hl] = 0;
-
-    *port = 80;
-    if (colon && (!slash || colon < slash)) {
-        *port = atoi(colon + 1);
-        if (*port <= 0 || *port > 65535) return false;
-    }
-    snprintf(path, pathsz, "%s", slash ? slash : "/");
-    return true;
-}
-
-/* Resolve host -> sockaddr_in (IPv4). */
+/* Resolve host -> sockaddr_in (IPv4). Used by tcping. */
 static bool resolve(const char *host, int port, struct sockaddr_in *sa)
 {
     memset(sa, 0, sizeof(*sa));
@@ -107,110 +86,173 @@ static int connect_timed(int sock, const struct sockaddr_in *sa, int timeout_ms)
     return 0;
 }
 
-/* net.get(url, timeoutMs?) -> {ok, status, body, ms, error} */
+/* ------------------------------------------------------------------ */
+/* Core request (http + https)                                         */
+/* ------------------------------------------------------------------ */
+
+/* http_req(ctx, url, method|"GET", body, contentType, timeoutMs)
+ * -> {ok, status, body, bytes, ms, error?} */
+static JSValue http_req(JSContext *ctx, const char *url, const char *method,
+                        const char *body, const char *contentType, int timeout_ms)
+{
+    JSValue result = JS_NewObject(ctx);
+    int64_t t0 = esp_timer_get_time();
+
+    if (!url || (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8))) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad url (need http:// or https://)"));
+        return result;
+    }
+    if (timeout_ms < 200) timeout_ms = 200;
+    if (timeout_ms > TIMEOUT_MAX) timeout_ms = TIMEOUT_MAX;
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .timeout_ms = timeout_ms,
+        .user_agent = "M5OS/1.1",
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+        .keep_alive_enable = false,
+        .cert_pem = NULL,           /* no CA verification (see header note) */
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "client init failed (OOM?)"));
+        return result;
+    }
+
+    if (method && strcmp(method, "POST") == 0) {
+        esp_http_client_set_method(client, HTTP_METHOD_POST);
+        if (contentType) esp_http_client_set_header(client, "Content-Type", contentType);
+        if (body) esp_http_client_set_post_field(client, body, (int)strlen(body));
+    }
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+
+    /* Read the body (cap BODY_CAP). */
+    char *buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    int total = 0;
+    if (buf && err == ESP_OK) {
+        int r;
+        while (total < BODY_CAP && (r = esp_http_client_read(client, buf + total, BODY_CAP - total)) > 0) {
+            total += r;
+        }
+        buf[total] = 0;
+    }
+
+    int64_t ms = (esp_timer_get_time() - t0) / 1000;
+    esp_http_client_cleanup(client);
+
+    JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, (int)ms));
+
+    if (err != ESP_OK) {
+        if (buf) heap_caps_free(buf);
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error",
+                         JS_NewString(ctx, esp_err_to_name(err)));
+        return result;
+    }
+
+    JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
+    JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, status));
+    if (buf) {
+        JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, buf, (size_t)total));
+        JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, total));
+        heap_caps_free(buf);
+    } else {
+        JS_SetPropertyStr(ctx, result, "body", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, 0));
+    }
+    return result;
+}
+
+/* net.get(url, timeoutMs?) -> {ok, status, body, bytes, ms, error} */
 static JSValue js_net_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     const char *url = JS_ToCString(ctx, argv[0]);
     if (!url) return JS_EXCEPTION;
-    int timeout_ms = 5000;
+    int timeout_ms = TIMEOUT_DEF;
     if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
-    if (timeout_ms < 200) timeout_ms = 200;
-    if (timeout_ms > 30000) timeout_ms = 30000;
-
-    JSValue result = JS_NewObject(ctx);
-    char host[64], path[128];
-    int port = 80;
-
-    if (!parse_url(url, host, sizeof(host), &port, path, sizeof(path))) {
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad url (http://host/path)"));
-        return result;
-    }
-
-    struct sockaddr_in sa;
-    if (!resolve(host, port, &sa)) {
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "DNS failed"));
-        return result;
-    }
-
-    int64_t t0 = esp_timer_get_time();
-    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock < 0) {
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "socket() failed"));
-        return result;
-    }
-
-    int cr = connect_timed(sock, &sa, timeout_ms);
-    if (cr != 0) {
-        close(sock);
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error",
-            JS_NewString(ctx, cr == -1 ? "connect timeout" : "connect failed"));
-        return result;
-    }
-
-    /* Receive deadline = remaining budget. */
-    struct timeval rv = { .tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof(rv));
-
-    char req[320];
-    int rn = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: M5OS/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        path, host);
-    if (rn <= 0 || (int)write(sock, req, (size_t)rn) != rn) {
-        close(sock);
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "send failed"));
-        return result;
-    }
-
-    char *buf = heap_caps_malloc(BODY_CAP + 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = heap_caps_malloc(BODY_CAP + 512, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!buf) {
-        close(sock);
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "OOM"));
-        return result;
-    }
-
-    int total = 0, r;
-    while (total < BODY_CAP && (r = recv(sock, buf + total, BODY_CAP - total, 0)) > 0) {
-        total += r;
-    }
-    close(sock);
-    int64_t ms = (esp_timer_get_time() - t0) / 1000;
-    buf[total > 0 ? total : 0] = 0;
-
-    JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, (int)ms));
-
-    if (total < 12 || strncmp(buf, "HTTP/", 5) != 0) {
-        heap_caps_free(buf);
-        JS_FreeCString(ctx, url);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "no/bad HTTP response"));
-        return result;
-    }
-
-    int status = atoi(buf + 9);
-    char *hdrEnd = strstr(buf, "\r\n\r\n");
-    int bodyOff = hdrEnd ? (int)(hdrEnd - buf) + 4 : total;
-    if (bodyOff > total) bodyOff = total;
-
-    JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
-    JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, status));
-    JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, buf + bodyOff, (size_t)(total - bodyOff)));
-    JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, total - bodyOff));
-    heap_caps_free(buf);
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms);
     JS_FreeCString(ctx, url);
-    return result;
+    return r;
+}
+
+/* net.post(url, body, contentType?, timeoutMs?) -> {ok, status, body, bytes, ms, error} */
+static JSValue js_net_post(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 2) return JS_ThrowTypeError(ctx, "net.post(url, body, contentType?, timeoutMs?)");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    const char *body = JS_ToCString(ctx, argv[1]);
+    if (!url || !body) {
+        JS_FreeCString(ctx, url); JS_FreeCString(ctx, body);
+        return JS_EXCEPTION;
+    }
+    const char *ct = (argc >= 3) ? JS_ToCString(ctx, argv[2]) : NULL;
+    int timeout_ms = TIMEOUT_DEF;
+    if (argc >= 4) JS_ToInt32(ctx, &timeout_ms, argv[3]);
+    JSValue r = http_req(ctx, url, "POST", body, ct ? ct : "application/octet-stream", timeout_ms);
+    JS_FreeCString(ctx, ct);
+    JS_FreeCString(ctx, url);
+    JS_FreeCString(ctx, body);
+    return r;
+}
+
+/* net.getJSON(url, timeoutMs?) -> {ok, data, status, ms, error}
+ * data = JSON.parse(body) or null. */
+static JSValue js_net_get_json(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    const char *url = JS_ToCString(ctx, argv[0]);
+    if (!url) return JS_EXCEPTION;
+    int timeout_ms = TIMEOUT_DEF;
+    if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms);
+    JS_FreeCString(ctx, url);
+
+    JSValue out = JS_NewObject(ctx);
+    JSValue okv = JS_GetPropertyStr(ctx, r, "ok");
+    bool ok = (JS_ToBool(ctx, okv) == 1);
+    JS_FreeValue(ctx, okv);
+    JS_SetPropertyStr(ctx, out, "ok", ok ? JS_TRUE : JS_FALSE);
+    JS_SetPropertyStr(ctx, out, "status", JS_DupValue(ctx, JS_GetPropertyStr(ctx, r, "status")));
+    JS_SetPropertyStr(ctx, out, "ms", JS_DupValue(ctx, JS_GetPropertyStr(ctx, r, "ms")));
+
+    JSValue data = JS_NULL;
+    if (ok) {
+        JSValue errv = JS_GetPropertyStr(ctx, r, "error");
+        if (!JS_IsUndefined(errv) && !JS_IsNull(errv)) {
+            JS_SetPropertyStr(ctx, out, "error", JS_DupValue(ctx, errv));
+        }
+        JSValue bodyv = JS_GetPropertyStr(ctx, r, "body");
+        JSValue glo = JS_GetGlobalObject(ctx);
+        JSValue json = JS_GetPropertyStr(ctx, glo, "JSON");
+        JSValue parse = JS_GetPropertyStr(ctx, json, "parse");
+        if (JS_IsFunction(ctx, parse)) {
+            JSValue parsed = JS_Call(ctx, parse, json, 1, &bodyv);
+            if (JS_IsException(parsed)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                JS_SetPropertyStr(ctx, out, "error", JS_NewString(ctx, "JSON parse failed"));
+            } else {
+                data = parsed;
+            }
+        } else {
+            JS_SetPropertyStr(ctx, out, "error", JS_NewString(ctx, "no JSON.parse"));
+        }
+        JS_FreeValue(ctx, parse); JS_FreeValue(ctx, json); JS_FreeValue(ctx, glo);
+        JS_FreeValue(ctx, bodyv); JS_FreeValue(ctx, errv);
+    } else {
+        JSValue errv = JS_GetPropertyStr(ctx, r, "error");
+        JS_SetPropertyStr(ctx, out, "error", JS_DupValue(ctx, errv));
+        JS_FreeValue(ctx, errv);
+    }
+    JS_SetPropertyStr(ctx, out, "data", data);
+    JS_FreeValue(ctx, r);
+    return out;
 }
 
 /* net.tcping(host, port?, timeoutMs?) -> {ok, ms, error} */
@@ -248,7 +290,7 @@ static JSValue js_net_tcping(JSContext *ctx, JSValueConst this_val, int argc, JS
     JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, (int)ms));
     if (cr != 0) {
         JS_SetPropertyStr(ctx, result, "error",
-            JS_NewString(ctx, cr == -1 ? "timeout" : "unreachable"));
+                         JS_NewString(ctx, cr == -1 ? "timeout" : "unreachable"));
     }
     return result;
 }
@@ -258,8 +300,10 @@ void js_net_init(JSContext *ctx)
     JSValue obj = JS_NewObject(ctx);
 
     static const JSCFunctionListEntry funcs[] = {
-        JS_CFUNC_DEF("get",    2, js_net_get),
-        JS_CFUNC_DEF("tcping", 3, js_net_tcping),
+        JS_CFUNC_DEF("get",     2, js_net_get),
+        JS_CFUNC_DEF("post",    4, js_net_post),
+        JS_CFUNC_DEF("getJSON", 2, js_net_get_json),
+        JS_CFUNC_DEF("tcping",  3, js_net_tcping),
     };
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 

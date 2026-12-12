@@ -15,6 +15,12 @@ void js_display_init(JSContext *ctx);
  * Call this once per frame from JS loop(). */
 void js_display_hw_flush(void);
 
+/* SPI bus handover (microSD support — js_sd.c). While the SD card owns
+ * the bus, flush() is a no-op and the panel holds its last frame. */
+void js_display_bus_release(void);
+void js_display_bus_reinit(void);
+bool js_display_bus_is_active(void);
+
 /* Get framebuffer dimensions (set by hw_init) */
 int  js_display_width(void);
 int  js_display_height(void);

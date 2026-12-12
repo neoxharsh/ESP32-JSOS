@@ -28,6 +28,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <errno.h>
+#include <math.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
@@ -37,12 +39,20 @@
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "cJSON.h"
 
 #include "esp_http_server.h"
 #include "js_app_loader.h"
 #include "js_transfer.h"
 #include "js_wifi.h"
+#include "js_settings.h"
+#include "js_logbuf.h"
+#include "js_ota.h"
+#include "js_temp.h"
+#include "js_neopixel.h"
+#include "js_audio.h"
 #include "web_ui.h"
 
 static const char *TAG = "js-transfer";
@@ -486,6 +496,323 @@ static esp_err_t upload_handler(httpd_req_t *req)
 }
 
 /* ------------------------------------------------------------------ */
+/* New endpoints (Dec 12 feature batch)                                */
+/* ------------------------------------------------------------------ */
+
+/* Recursive mkdir for a relative path (like open_upload_rel's parent walk). */
+static bool mkdirs_rel(const char *rel)
+{
+    char path[192];
+    storage_path(rel, path, sizeof(path));
+    for (char *p = path + strlen("/storage/"); *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(path, 0755);
+            *p = '/';
+        }
+    }
+    return (mkdir(path, 0755) == 0) || (errno == EEXIST);
+}
+
+static esp_err_t api_download(httpd_req_t *req)
+{
+    char query[192] = {0}, rel[128] = {0};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    httpd_query_key_value(query, "path", rel, sizeof(rel));
+
+    if (!relpath_ok(rel, false)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad path");
+        return ESP_OK;
+    }
+    char full[192];
+    storage_path(rel, full, sizeof(full));
+    struct stat st;
+    if (stat(full, &st) != 0 || S_ISDIR(st.st_mode)) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
+        return ESP_OK;
+    }
+    FILE *f = fopen(full, "rb");
+    if (!f) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "open failed");
+        return ESP_OK;
+    }
+    const char *base = strrchr(rel, '/');
+    base = base ? base + 1 : rel;
+    char disp[160];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", base);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+
+    static char buf[2048];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (httpd_resp_send_chunk(req, buf, n) != ESP_OK) break;
+    }
+    fclose(f);
+    httpd_resp_send_chunk(req, NULL, 0);   /* terminate chunked body */
+    return ESP_OK;
+}
+
+static esp_err_t api_rename(httpd_req_t *req)
+{
+    char query[384] = {0}, rel[128] = {0}, newname[96] = {0};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    httpd_query_key_value(query, "path", rel, sizeof(rel));
+    httpd_query_key_value(query, "name", newname, sizeof(newname));
+
+    if (!relpath_ok(rel, false) || !comp_ok(newname, strlen(newname))) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad path/name\"}");
+        return ESP_OK;
+    }
+    /* Split rel into directory + basename; rename within the same dir. */
+    char dir[128] = {0}, oldbase[128] = {0};
+    const char *slash = strrchr(rel, '/');
+    if (slash) {
+        snprintf(dir, sizeof(dir), "%.*s", (int)(slash - rel), rel);
+        snprintf(oldbase, sizeof(oldbase), "%s", slash + 1);
+    } else {
+        snprintf(oldbase, sizeof(oldbase), "%s", rel);
+    }
+    char oldfull[288], newfull[288];
+    if (dir[0]) {
+        snprintf(oldfull, sizeof(oldfull), "/storage/%s/%s", dir, oldbase);
+        snprintf(newfull, sizeof(newfull), "/storage/%s/%s", dir, newname);
+    } else {
+        snprintf(oldfull, sizeof(oldfull), "/storage/%s", oldbase);
+        snprintf(newfull, sizeof(newfull), "/storage/%s", newname);
+    }
+
+    xSemaphoreTake(g_file_lock, portMAX_DELAY);
+    int rc = rename(oldfull, newfull);
+    xSemaphoreGive(g_file_lock);
+
+    if (rc != 0) {
+        send_json(req, "{\"ok\":false,\"error\":\"rename failed\"}");
+        return ESP_OK;
+    }
+    char newrel[256];
+    if (dir[0]) snprintf(newrel, sizeof(newrel), "%s/%s", dir, newname);
+    else        snprintf(newrel, sizeof(newrel), "%s", newname);
+    char esc[256];
+    json_escape_into(newrel, esc, sizeof(esc));
+    char out[320];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"path\":\"%s\"}", esc);
+    send_json(req, out);
+    return ESP_OK;
+}
+
+static esp_err_t api_mkdir(httpd_req_t *req)
+{
+    char query[192] = {0}, rel[128] = {0};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    httpd_query_key_value(query, "path", rel, sizeof(rel));
+
+    if (!relpath_ok(rel, false)) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad path\"}");
+        return ESP_OK;
+    }
+    xSemaphoreTake(g_file_lock, portMAX_DELAY);
+    bool ok = mkdirs_rel(rel);
+    xSemaphoreGive(g_file_lock);
+    send_json(req, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"mkdir failed\"}");
+    return ESP_OK;
+}
+
+static esp_err_t api_logs(httpd_req_t *req)
+{
+    char query[64] = {0}, since_s[16] = {0};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    httpd_query_key_value(query, "since", since_s, sizeof(since_s));
+    uint32_t total = js_logbuf_count();
+    uint32_t start = (uint32_t)atoi(since_s);
+    if (start > total) start = total;          /* client caught up */
+    if (total - start > 64) start = total - 64; /* cap burst */
+
+    size_t cap = 256 + 64 * 224;
+    char *out = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out) out = heap_caps_malloc(cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!out) {
+        send_json(req, "{\"error\":\"oom\"}");
+        return ESP_OK;
+    }
+    int o = snprintf(out, cap, "{\"count\":%u,\"lines\":[", (unsigned)total);
+    for (uint32_t i = start; i < total && (size_t)o < cap - 256; i++) {
+        char line[160], esc[200];
+        if (!js_logbuf_get(i, line, sizeof(line))) continue;
+        json_escape_into(line, esc, sizeof(esc));
+        int w = snprintf(out + o, cap - (size_t)o, "%s\"%s\"", (o > 30) ? "," : "", esc);
+        if (w < 0 || (size_t)(o + w) >= cap) break;
+        o += w;
+    }
+    snprintf(out + o, cap - (size_t)o, "]}");
+    send_json(req, out);
+    heap_caps_free(out);
+    return ESP_OK;
+}
+
+static esp_err_t api_settings_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, js_settings_json());
+    return ESP_OK;
+}
+
+static esp_err_t api_settings_post(httpd_req_t *req)
+{
+    char buf[1024];
+    int remaining = req->content_len;
+    if (remaining <= 0 || remaining > (int)sizeof(buf) - 1) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad body size\"}");
+        return ESP_OK;
+    }
+    int received = httpd_req_recv(req, buf, remaining);
+    if (received <= 0) {
+        send_json(req, "{\"ok\":false,\"error\":\"recv failed\"}");
+        return ESP_OK;
+    }
+    buf[received] = 0;
+    /* Drain any leftover bytes. */
+    while (received < remaining) {
+        int r = httpd_req_recv(req, buf, remaining - received);
+        if (r <= 0) break;
+        received += r;
+    }
+    bool ok = js_settings_apply_json(buf);
+    ESP_LOGI(TAG, "web settings update -> %s", ok ? "ok" : "FAILED");
+    send_json(req, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"bad json\"}");
+    return ESP_OK;
+}
+
+static esp_err_t api_sys(httpd_req_t *req)
+{
+    float t = js_temp_read_c();
+    char tbuf[16];
+    if (isnan(t)) snprintf(tbuf, sizeof(tbuf), "null");
+    else          snprintf(tbuf, sizeof(tbuf), "%.1f", (double)t);
+    char out[384];
+    snprintf(out, sizeof(out),
+        "{\"temp\":%s,\"heapFree\":%u,\"heapMin\":%u,\"psramFree\":%u,"
+        "\"uptimeMs\":%lld,\"partition\":\"%s\",\"resetReason\":%d}",
+        tbuf,
+        (unsigned)esp_get_free_heap_size(),
+        (unsigned)esp_get_minimum_free_heap_size(),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        (long long)(esp_timer_get_time() / 1000),
+        js_ota_current_partition(),
+        (int)esp_reset_reason());
+    send_json(req, out);
+    return ESP_OK;
+}
+
+static esp_err_t api_cmd(httpd_req_t *req)
+{
+    char buf[256];
+    int remaining = req->content_len;
+    if (remaining <= 0 || remaining > (int)sizeof(buf) - 1) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad body\"}");
+        return ESP_OK;
+    }
+    int received = httpd_req_recv(req, buf, remaining);
+    if (received <= 0) {
+        send_json(req, "{\"ok\":false,\"error\":\"recv failed\"}");
+        return ESP_OK;
+    }
+    buf[received] = 0;
+
+    cJSON *j = cJSON_Parse(buf);
+    if (!j) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad json\"}");
+        return ESP_OK;
+    }
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(j, "type");
+    bool ok = false;
+    if (cJSON_IsString(type) && !strcmp(type->valuestring, "led")) {
+        const cJSON *r = cJSON_GetObjectItemCaseSensitive(j, "r");
+        const cJSON *g = cJSON_GetObjectItemCaseSensitive(j, "g");
+        const cJSON *b = cJSON_GetObjectItemCaseSensitive(j, "b");
+        if (cJSON_IsNumber(r) && cJSON_IsNumber(g) && cJSON_IsNumber(b)) {
+            ok = js_np_web_set((int)r->valuedouble, (int)g->valuedouble, (int)b->valuedouble);
+        }
+    } else if (cJSON_IsString(type) && !strcmp(type->valuestring, "ledoff")) {
+        ok = js_np_web_off();
+    } else if (cJSON_IsString(type) && !strcmp(type->valuestring, "tone")) {
+        const cJSON *f = cJSON_GetObjectItemCaseSensitive(j, "freq");
+        const cJSON *ms = cJSON_GetObjectItemCaseSensitive(j, "ms");
+        if (cJSON_IsNumber(f)) {
+            ok = js_audio_web_tone((int)f->valuedouble,
+                                   cJSON_IsNumber(ms) ? (int)ms->valuedouble : 300);
+        }
+    }
+    cJSON_Delete(j);
+    send_json(req, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"cmd failed (strip/audio not ready?)\"}");
+    return ESP_OK;
+}
+
+static esp_err_t api_ota_status(httpd_req_t *req)
+{
+    char out[192];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"current\":\"%s\",\"next\":\"%s\"}",
+             js_ota_current_partition(), js_ota_next_partition());
+    send_json(req, out);
+    return ESP_OK;
+}
+
+/* Stream an uploaded .bin straight into the inactive OTA slot. */
+static esp_err_t api_ota_post(httpd_req_t *req)
+{
+    int total = req->content_len;
+    if (total <= 0 || total > 3 * 1024 * 1024) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad image size\"}");
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "OTA upload start: %d bytes -> %s", total, js_ota_next_partition());
+    if (!js_ota_begin((size_t)total)) {
+        send_json(req, "{\"ok\":false,\"error\":\"ota begin failed\"}");
+        return ESP_OK;
+    }
+    static char buf[4096];
+    int remaining = total;
+    bool ok = true;
+    while (remaining > 0) {
+        int want = remaining < (int)sizeof(buf) ? remaining : (int)sizeof(buf);
+        int r = httpd_req_recv(req, buf, want);
+        if (r <= 0) { ok = false; break; }
+        if (!js_ota_write(buf, (size_t)r)) { ok = false; break; }
+        remaining -= r;
+    }
+    if (ok) ok = js_ota_finish();     /* verifies the image checksum */
+    if (!ok) js_ota_abort();
+
+    ESP_LOGW(TAG, "OTA upload %s", ok ? "OK — rebooting into new image" : "FAILED");
+    send_json(req, ok ? "{\"ok\":true,\"rebooting\":true}"
+                      : "{\"ok\":false,\"error\":\"ota failed (image rejected?)\"}");
+    if (ok) xTaskCreate(reboot_task, "reboot", 2048, NULL, 4, NULL);
+    return ESP_OK;
+}
+
+/* Stream the running app partition back out as a downloadable .bin. */
+static esp_err_t api_firmware_backup(httpd_req_t *req)
+{
+    long size = js_ota_running_size();
+    if (size <= 0) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no running partition");
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition",
+                       "attachment; filename=\"m5os-firmware.bin\"");
+    static char buf[4096];
+    for (long off = 0; off < size; off += (long)sizeof(buf)) {
+        uint32_t n = (uint32_t)((size - off < (long)sizeof(buf)) ? (size - off) : (long)sizeof(buf));
+        long got = js_ota_read_at((uint32_t)off, buf, n);
+        if (got <= 0) break;
+        if (httpd_resp_send_chunk(req, buf, (size_t)got) != ESP_OK) break;
+    }
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------ */
 /* Serial PUT task (unchanged protocol)                                */
 /* ------------------------------------------------------------------ */
 
@@ -529,7 +856,7 @@ static void wifi_start(void) {
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_open_sockets = 3;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 28;
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "httpd start failed");
         return;
@@ -540,22 +867,44 @@ static void wifi_start(void) {
     httpd_uri_t list = { .uri = "/api/list",    .method = HTTP_GET,  .handler = api_list };
     httpd_uri_t upload = { .uri = "/api/upload", .method = HTTP_POST, .handler = api_upload };
     httpd_uri_t del = { .uri = "/api/delete",   .method = HTTP_POST, .handler = api_delete };
+    httpd_uri_t download = { .uri = "/api/download", .method = HTTP_GET,  .handler = api_download };
+    httpd_uri_t rename_ = { .uri = "/api/rename",    .method = HTTP_POST, .handler = api_rename };
+    httpd_uri_t mkd = { .uri = "/api/mkdir",    .method = HTTP_POST, .handler = api_mkdir };
     httpd_uri_t wifi_get = { .uri = "/api/wifi", .method = HTTP_GET, .handler = api_wifi_get };
     httpd_uri_t wifi_post = { .uri = "/api/wifi", .method = HTTP_POST, .handler = api_wifi_post };
     httpd_uri_t wifi_forget = { .uri = "/api/wifi/forget", .method = HTTP_POST, .handler = api_wifi_forget };
     httpd_uri_t status = { .uri = "/api/status", .method = HTTP_GET, .handler = api_status };
     httpd_uri_t reboot = { .uri = "/api/reboot", .method = HTTP_POST, .handler = api_reboot };
+    httpd_uri_t settings_get = { .uri = "/api/settings", .method = HTTP_GET,  .handler = api_settings_get };
+    httpd_uri_t settings_post = { .uri = "/api/settings", .method = HTTP_POST, .handler = api_settings_post };
+    httpd_uri_t logs = { .uri = "/api/logs", .method = HTTP_GET, .handler = api_logs };
+    httpd_uri_t sys = { .uri = "/api/sys", .method = HTTP_GET, .handler = api_sys };
+    httpd_uri_t cmd = { .uri = "/api/cmd", .method = HTTP_POST, .handler = api_cmd };
+    httpd_uri_t ota_status = { .uri = "/api/ota/status", .method = HTTP_GET,  .handler = api_ota_status };
+    httpd_uri_t ota_post = { .uri = "/api/ota", .method = HTTP_POST, .handler = api_ota_post };
+    httpd_uri_t fw_backup = { .uri = "/api/firmware/backup", .method = HTTP_GET, .handler = api_firmware_backup };
 
     httpd_register_uri_handler(server, &root);
     httpd_register_uri_handler(server, &legacy);
     httpd_register_uri_handler(server, &list);
     httpd_register_uri_handler(server, &upload);
     httpd_register_uri_handler(server, &del);
+    httpd_register_uri_handler(server, &download);
+    httpd_register_uri_handler(server, &rename_);
+    httpd_register_uri_handler(server, &mkd);
     httpd_register_uri_handler(server, &wifi_get);
     httpd_register_uri_handler(server, &wifi_post);
     httpd_register_uri_handler(server, &wifi_forget);
     httpd_register_uri_handler(server, &status);
     httpd_register_uri_handler(server, &reboot);
+    httpd_register_uri_handler(server, &settings_get);
+    httpd_register_uri_handler(server, &settings_post);
+    httpd_register_uri_handler(server, &logs);
+    httpd_register_uri_handler(server, &sys);
+    httpd_register_uri_handler(server, &cmd);
+    httpd_register_uri_handler(server, &ota_status);
+    httpd_register_uri_handler(server, &ota_post);
+    httpd_register_uri_handler(server, &fw_backup);
 
     ESP_LOGI(TAG, "file manager: http://192.168.4.1/ (AP: M5Stack-QuickJS / quickjs123)");
 }

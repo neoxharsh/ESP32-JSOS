@@ -32,6 +32,7 @@
 
 #include "js_wifi.h"
 #include "js_time.h"
+#include "js_mdns.h"
 
 #ifndef countof
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
@@ -81,6 +82,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
             s_state = (s_state == STA_CONNECTING) ? STA_FAILED : STA_IDLE;
             s_ip[0] = 0;
             s_rssi = 0;
+            js_mdns_update_ip("");   /* stop answering mDNS while offline */
             break;
         }
         case WIFI_EVENT_SCAN_DONE: {
@@ -112,6 +114,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&e->ip_info.ip));
         s_state = STA_CONNECTED;
         ESP_LOGI(TAG, "STA connected, ip %s", s_ip);
+        js_mdns_update_ip(s_ip);   /* m5fire.local -> this IP (+ gratuitous announce) */
+        js_time_auto_sync();       /* NTP sync in a one-shot task (settings-gated) */
     }
 }
 
@@ -271,6 +275,11 @@ void js_wifi_sta_info(const char **state, char *ip, size_t ipsz, int *rssi)
             if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) *rssi = info.rssi;
         }
     }
+}
+
+const char *js_wifi_get_ip(void)
+{
+    return s_ip;
 }
 
 /* ------------------------------------------------------------------ */

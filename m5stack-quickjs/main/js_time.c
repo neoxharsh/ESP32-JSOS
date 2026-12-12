@@ -7,11 +7,14 @@
 #include <time.h>
 #include <sys/time.h>
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
 
 #include "js_time.h"
+#include "js_settings.h"
 
 #ifndef countof
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
@@ -133,31 +136,19 @@ static JSValue js_time_tz(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return JS_TRUE;
 }
 
-/* time.sync(server?, timeoutMs?) -> {ok, epoch, error} */
-static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+/* NTP exchange core (no JS): resolve server, query, validate, set clock.
+ * Returns true and fills *out_epoch on success. Shared by time.sync()
+ * and the boot-time auto-sync. */
+bool js_time_sync_core(const char *server, int timeout_ms, time_t *out_epoch)
 {
-    char server_buf[64];
-    const char *server = NTP_DEFAULT_SERVER;
-    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
-        const char *s = JS_ToCString(ctx, argv[0]);
-        if (s) {
-            snprintf(server_buf, sizeof(server_buf), "%s", s);
-            JS_FreeCString(ctx, s);
-            server = server_buf;
-        }
-    }
-    int timeout_ms = 3000;
-    if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+    if (!server) server = NTP_DEFAULT_SERVER;
     if (timeout_ms < 200) timeout_ms = 200;
     if (timeout_ms > 15000) timeout_ms = 15000;
 
-    JSValue result = JS_NewObject(ctx);
-
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "socket() failed"));
-        return result;
+        ESP_LOGE(TAG, "ntp socket() failed");
+        return false;
     }
 
     struct timeval tv = {
@@ -178,10 +169,9 @@ static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSV
     } else {
         u32_t ip = inet_addr(server);
         if (ip == INADDR_NONE) {
+            ESP_LOGE(TAG, "ntp DNS lookup failed: %s", server);
             closesocket(sock);
-            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "DNS lookup failed"));
-            return result;
+            return false;
         }
         sa.sin_addr.s_addr = ip;
     }
@@ -198,10 +188,9 @@ static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSV
 
     if (sendto(sock, req, sizeof(req), 0,
                (struct sockaddr *)&sa, sizeof(sa)) != (int)sizeof(req)) {
+        ESP_LOGE(TAG, "ntp sendto failed");
         closesocket(sock);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "sendto failed"));
-        return result;
+        return false;
     }
 
     uint8_t resp[48];
@@ -209,15 +198,12 @@ static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSV
     closesocket(sock);
 
     if (n != (int)sizeof(resp)) {
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error",
-            JS_NewString(ctx, n < 0 ? "timeout / no response" : "short response"));
-        return result;
+        ESP_LOGW(TAG, "ntp: timeout / no response (n=%d)", n);
+        return false;
     }
     if ((resp[0] & 0x07) != 0x04) {   /* mode must be 4 (server) */
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad NTP mode"));
-        return result;
+        ESP_LOGW(TAG, "ntp: bad mode");
+        return false;
     }
 
     /* Transmit timestamp = bytes 40..47: the UPPER 32 bits are whole seconds
@@ -231,9 +217,7 @@ static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSV
         secs64 > (uint64_t)NTP_TO_EPOCH_BIAS + 4102444800ULL) {   /* > 2100 */
         ESP_LOGE(TAG, "NTP bad timestamp: %02X %02X %02X %02X (secs=%u)",
                  resp[40], resp[41], resp[42], resp[43], (unsigned)secs);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "invalid timestamp"));
-        return result;
+        return false;
     }
     time_t epoch = (time_t)(secs - NTP_TO_EPOCH_BIAS);
 
@@ -244,10 +228,78 @@ static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSV
     epoch_to_tm(epoch, &t);
     ESP_LOGI(TAG, "NTP sync OK: %04d-%02d-%02d %02d:%02d:%02d",
              t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+    if (out_epoch) *out_epoch = epoch;
+    return true;
+}
 
-    JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
-    JS_SetPropertyStr(ctx, result, "epoch", JS_NewInt64(ctx, (int64_t)epoch));
+/* time.sync(server?, timeoutMs?) -> {ok, epoch, error} */
+static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    char server_buf[64];
+    const char *server = NTP_DEFAULT_SERVER;
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            snprintf(server_buf, sizeof(server_buf), "%s", s);
+            JS_FreeCString(ctx, s);
+            server = server_buf;
+        }
+    }
+    int timeout_ms = 3000;
+    if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+
+    JSValue result = JS_NewObject(ctx);
+    time_t epoch = 0;
+    if (js_time_sync_core(server, timeout_ms, &epoch)) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
+        JS_SetPropertyStr(ctx, result, "epoch", JS_NewInt64(ctx, (int64_t)epoch));
+    } else {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error",
+                         JS_NewString(ctx, "sync failed (details on serial)"));
+    }
     return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Auto-sync — called from the Wi-Fi GOT_IP event handler.              */
+/* Runs in a one-shot task (the NTP exchange blocks up to ~5 s and must */
+/* not stall the event task or the JS loop). Gated by settings.autoNtp. */
+/* Syncs when the clock is unset (< 2023) or the last auto-sync is      */
+/* older than 6 h. A manually-set clock is left alone until it ages.    */
+/* ------------------------------------------------------------------ */
+
+static volatile bool s_auto_running = false;
+static time_t s_last_auto_sync = 0;
+
+#define AUTO_RESYNC_SEC (6 * 3600)
+
+static void ntp_auto_task(void *arg)
+{
+    s_auto_running = true;
+    const char *server = js_settings_get_str("ntpServer", NTP_DEFAULT_SERVER);
+    time_t epoch = 0;
+    if (js_time_sync_core(server, 5000, &epoch)) {
+        s_last_auto_sync = epoch;
+    } else {
+        ESP_LOGW(TAG, "auto-NTP failed — retries on next reconnect");
+    }
+    s_auto_running = false;
+    vTaskDelete(NULL);
+}
+
+void js_time_auto_sync(void)
+{
+    if (s_auto_running) return;
+    if (!js_settings_get_bool("autoNtp", true)) return;
+    time_t now = time(NULL);
+    bool unsynced = now < 1700000000;   /* ~Nov 2023: no RTC battery -> always after boot */
+    bool stale = s_last_auto_sync != 0 && (now - s_last_auto_sync > AUTO_RESYNC_SEC);
+    if (!unsynced && !stale) return;
+    ESP_LOGI(TAG, "auto-NTP: clock %s — syncing", unsynced ? "unset" : "stale (>6h)");
+    if (xTaskCreate(ntp_auto_task, "ntp-auto", 6144, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "auto-NTP task OOM");
+    }
 }
 
 void js_time_init(JSContext *ctx)

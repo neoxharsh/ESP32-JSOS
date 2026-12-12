@@ -19,7 +19,15 @@
 #define JS_NEOPIXEL_H
 
 #include "quickjs.h"
+#include <stdbool.h>
 
 void js_neopixel_init(JSContext *ctx);
+
+/* Web UI control (called from the httpd task — mutex-protected, safe).
+ * js_np_web_set lazy-inits the Fire bar (GPIO15 x10) if no app has.
+ * Last writer wins: an animating app overwrites web colors on its next
+ * frame — by design. */
+bool js_np_web_set(int r, int g, int b);
+bool js_np_web_off(void);
 
 #endif /* JS_NEOPIXEL_H */

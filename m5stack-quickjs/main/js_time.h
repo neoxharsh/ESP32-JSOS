@@ -22,6 +22,8 @@
 #ifndef JS_TIME_H
 #define JS_TIME_H
 
+#include <stdbool.h>
+#include <time.h>
 #include "quickjs.h"
 
 void js_time_init(JSContext *ctx);
@@ -30,5 +32,14 @@ void js_time_init(JSContext *ctx);
  * UTC+5:30). Used by time.tz() and by the boot Wi-Fi connect (tz field of
  * /storage/wifi.json). */
 void js_time_set_tz_minutes(int min);
+
+/* NTP exchange without JS (used by time.sync and the auto-sync task).
+ * Returns true and fills *out_epoch on success. */
+bool js_time_sync_core(const char *server, int timeout_ms, time_t *out_epoch);
+
+/* Boot-time auto-sync: called from the Wi-Fi GOT_IP handler. Spawns a
+ * one-shot task when settings.autoNtp is on and the clock is unset (>6 h
+ * stale re-syncs). Non-blocking. */
+void js_time_auto_sync(void);
 
 #endif /* JS_TIME_H */

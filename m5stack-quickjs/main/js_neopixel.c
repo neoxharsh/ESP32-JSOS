@@ -26,6 +26,8 @@
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "driver/rmt_tx.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "js_neopixel.h"
 
@@ -48,6 +50,7 @@ static rmt_encoder_handle_t s_encoder = NULL;
 static uint8_t *s_buf = NULL;      /* GRB bytes, internal RAM */
 static int s_num = 0;
 static int s_brightness = 255;
+static SemaphoreHandle_t s_buf_lock = NULL;   /* JS loop <-> httpd task */
 
 /* ------------------------------------------------------------------ */
 /* LED strip encoder: bytes + explicit reset code (M5Unified design)   */
@@ -174,23 +177,16 @@ static void np_teardown(void)
     s_num = 0;
 }
 
-static JSValue js_np_setup(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+/* Hardware init (no JS): buffer + GPIO + RMT channel + encoder + enable.
+ * Called with s_buf_lock held by both JS setup() and the web setter. */
+static bool np_hw_init(int gpio, int num, int bright, int open_drain)
 {
-    int gpio, num;
-    int bright = 255;
-    int open_drain = 0;   /* Fire bar: push-pull (proven w/ factory fw).
-                           * 4th arg = 1 only for special 5V setups. */
-    if (argc < 2 || JS_ToInt32(ctx, &gpio, argv[0]) || JS_ToInt32(ctx, &num, argv[1]) ||
-        num <= 0 || num > 1024)
-        return JS_ThrowTypeError(ctx, "neopixel.setup(gpio, num, brightness?, openDrain?)");
-    if (argc >= 3) JS_ToInt32(ctx, &bright, argv[2]);
-    if (argc >= 4) JS_ToInt32(ctx, &open_drain, argv[3]);
-
-    np_teardown();
-
     s_buf = heap_caps_malloc((size_t)num * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_buf) s_buf = heap_caps_malloc((size_t)num * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_buf) return JS_ThrowTypeError(ctx, "neopixel: out of memory");
+    if (!s_buf) {
+        ESP_LOGE(TAG, "no memory for %d-LED buffer", num);
+        return false;
+    }
     memset(s_buf, 0, (size_t)num * 3);
 
     /* Normalize the pad: push-pull output LOW before RMT takes over
@@ -215,14 +211,14 @@ static JSValue js_np_setup(JSContext *ctx, JSValueConst this_val, int argc, JSVa
         s_chan = NULL;
         heap_caps_free(s_buf); s_buf = NULL;
         ESP_LOGE(TAG, "rmt_new_tx_channel: %s", esp_err_to_name(err));
-        return JS_ThrowTypeError(ctx, "neopixel: RMT channel failed");
+        return false;
     }
 
     err = rmt_new_led_strip_encoder(NP_T0H, NP_T0L, NP_T1H, NP_T1L, NP_RESET_US, &s_encoder);
     if (err != ESP_OK) {
         np_teardown();
         ESP_LOGE(TAG, "encoder: %s", esp_err_to_name(err));
-        return JS_ThrowTypeError(ctx, "neopixel: encoder failed");
+        return false;
     }
 
     /* THE critical step: without ENABLE, rmt_transmit() silently never
@@ -231,13 +227,34 @@ static JSValue js_np_setup(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     if (err != ESP_OK) {
         np_teardown();
         ESP_LOGE(TAG, "rmt_enable: %s", esp_err_to_name(err));
-        return JS_ThrowTypeError(ctx, "neopixel: RMT enable failed");
+        return false;
     }
 
     s_num = num;
     s_brightness = bright < 0 ? 0 : (bright > 255 ? 255 : bright);
     ESP_LOGI(TAG, "strip on GPIO%d: %d LED(s), brightness %d, %s, rmt enabled",
              gpio, num, s_brightness, open_drain ? "open-drain" : "push-pull");
+    return true;
+}
+
+static JSValue js_np_setup(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int gpio, num;
+    int bright = 255;
+    int open_drain = 0;   /* Fire bar: push-pull (proven w/ factory fw).
+                           * 4th arg = 1 only for special 5V setups. */
+    if (argc < 2 || JS_ToInt32(ctx, &gpio, argv[0]) || JS_ToInt32(ctx, &num, argv[1]) ||
+        num <= 0 || num > 1024)
+        return JS_ThrowTypeError(ctx, "neopixel.setup(gpio, num, brightness?, openDrain?)");
+    if (argc >= 3) JS_ToInt32(ctx, &bright, argv[2]);
+    if (argc >= 4) JS_ToInt32(ctx, &open_drain, argv[3]);
+
+    np_teardown();
+
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    bool ok = np_hw_init(gpio, num, bright, open_drain);
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+    if (!ok) return JS_ThrowTypeError(ctx, "neopixel: init failed (see serial log)");
     return JS_TRUE;
 }
 
@@ -255,9 +272,11 @@ static JSValue js_np_set_pixel(JSContext *ctx, JSValueConst this_val, int argc, 
         i < 0 || i >= s_num)
         return JS_ThrowTypeError(ctx, "neopixel.setPixel(i, r, g, b)");
     /* WS2812/SK6812 expect GRB order. */
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
     s_buf[i * 3 + 0] = (uint8_t)np_apply(g);
     s_buf[i * 3 + 1] = (uint8_t)np_apply(r);
     s_buf[i * 3 + 2] = (uint8_t)np_apply(b);
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
     return JS_UNDEFINED;
 }
 
@@ -268,17 +287,23 @@ static JSValue js_np_fill(JSContext *ctx, JSValueConst this_val, int argc, JSVal
         JS_ToInt32(ctx, &b, argv[2]))
         return JS_ThrowTypeError(ctx, "neopixel.fill(r, g, b)");
     uint8_t grb[3] = { (uint8_t)np_apply(g), (uint8_t)np_apply(r), (uint8_t)np_apply(b) };
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
     for (int i = 0; i < s_num; i++) {
         s_buf[i * 3 + 0] = grb[0];
         s_buf[i * 3 + 1] = grb[1];
         s_buf[i * 3 + 2] = grb[2];
     }
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
     return JS_UNDEFINED;
 }
 
 static JSValue js_np_clear(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    if (s_buf) memset(s_buf, 0, (size_t)s_num * 3);
+    if (s_buf) {
+        if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+        memset(s_buf, 0, (size_t)s_num * 3);
+        if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+    }
     return JS_UNDEFINED;
 }
 
@@ -292,7 +317,9 @@ static JSValue js_np_show(JSContext *ctx, JSValueConst this_val, int argc, JSVal
             .queue_nonblocking = 1,   /* never block the JS loop */
         },
     };
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
     esp_err_t err = rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg);
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
     if (err == ESP_ERR_NOT_FINISHED || err == ESP_ERR_INVALID_STATE) {
         return JS_FALSE;    /* busy — drop this frame */
     }
@@ -320,6 +347,7 @@ static JSValue js_np_brightness(JSContext *ctx, JSValueConst this_val, int argc,
 void js_neopixel_init(JSContext *ctx)
 {
     JSValue obj = JS_NewObject(ctx);
+    if (!s_buf_lock) s_buf_lock = xSemaphoreCreateMutex();
 
     static const JSCFunctionListEntry funcs[] = {
         JS_CFUNC_DEF("setup",      4, js_np_setup),
@@ -333,4 +361,55 @@ void js_neopixel_init(JSContext *ctx)
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 
     JS_SetPropertyStr(ctx, JS_GetGlobalObject(ctx), "neopixel", obj);
+}
+
+/* ------------------------------------------------------------------ */
+/* Web UI control (httpd task — mutex-protected)                       */
+/* ------------------------------------------------------------------ */
+
+#define WEB_GPIO 15
+#define WEB_NUM  10
+#define WEB_BRIGHT 140
+
+bool js_np_web_set(int r, int g, int b)
+{
+    if (!s_buf_lock) return false;   /* QuickJS not up yet */
+    xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    if (!s_buf) {
+        /* Lazy-init the Fire bar so web control works before any app runs. */
+        if (!np_hw_init(WEB_GPIO, WEB_NUM, WEB_BRIGHT, 0)) {
+            xSemaphoreGive(s_buf_lock);
+            return false;
+        }
+    }
+    uint8_t grb[3] = { (uint8_t)np_apply(g), (uint8_t)np_apply(r), (uint8_t)np_apply(b) };
+    for (int i = 0; i < s_num; i++) {
+        s_buf[i * 3 + 0] = grb[0];
+        s_buf[i * 3 + 1] = grb[1];
+        s_buf[i * 3 + 2] = grb[2];
+    }
+    rmt_transmit_config_t tcfg = {
+        .loop_count = 0,
+        .flags = { .eot_level = 0, .queue_nonblocking = 1 },
+    };
+    esp_err_t err = rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg);
+    xSemaphoreGive(s_buf_lock);
+    return (err == ESP_OK);
+}
+
+bool js_np_web_off(void)
+{
+    if (!s_buf_lock) return false;
+    xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    bool ok = false;
+    if (s_buf && s_chan && s_encoder) {
+        memset(s_buf, 0, (size_t)s_num * 3);
+        rmt_transmit_config_t tcfg = {
+            .loop_count = 0,
+            .flags = { .eot_level = 0, .queue_nonblocking = 1 },
+        };
+        ok = (rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg) == ESP_OK);
+    }
+    xSemaphoreGive(s_buf_lock);
+    return ok;
 }

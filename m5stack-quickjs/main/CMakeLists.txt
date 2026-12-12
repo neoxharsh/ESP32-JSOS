@@ -22,10 +22,23 @@ idf_component_register(
          "js_wifi.c"
          "js_net.c"
          "js_ble.c"
+         # Dec 12 feature batch
+         "js_watchdog.c"
+         "js_settings.c"
+         "js_logbuf.c"
+         "js_temp.c"
+         "js_mdns.c"
+         "js_ota.c"
+         "js_fs.c"
+         "js_sd.c"
+         "js_mqtt.c"
+         "js_repl.c"
     INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}" ".."
     REQUIRES esp_timer esp_lcd driver fatfs wear_levelling nvs_flash esp_wifi esp_netif esp_event esp_http_server
              heap esp_psram lwip json
              esp_driver_i2c esp_driver_spi esp_driver_rmt esp_driver_dac esp_adc bt
+             mqtt app_update partition_table esp_http_client esp-tls mbedtls
+             esp_driver_tsens esp_driver_sdspi sdmmc
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE CONFIG_MALLOC_USABLE_SIZE=0)

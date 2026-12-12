@@ -34,6 +34,16 @@
 #include "js_wifi.h"
 #include "js_net.h"
 #include "js_ble.h"
+/* Dec 12 feature batch */
+#include "js_watchdog.h"
+#include "js_settings.h"
+#include "js_mdns.h"
+#include "js_repl.h"
+#include "js_temp.h"
+#include "js_sd.h"
+#include "js_fs.h"
+#include "js_mqtt.h"
+#include "js_logbuf.h"
 
 static const char *TAG = "m5stack-quickjs";
 
@@ -94,6 +104,13 @@ static void init_quickjs(void) {
     js_wifi_init(g_ctx);
     js_net_init(g_ctx);
     js_ble_init(g_ctx);
+    /* Dec 12 feature batch */
+    js_settings_init_js(g_ctx);
+    js_temp_init_js(g_ctx);
+    js_watchdog_init_js(g_ctx);
+    js_fs_init_js(g_ctx);
+    js_sd_init_js(g_ctx);
+    js_mqtt_init_js(g_ctx);
 
     /* Also expose a bare 'm5stack' object with millis() etc. */
     JSValue m5stack = JS_NewObject(g_ctx);
@@ -211,10 +228,20 @@ JSValue js_console_log(JSContext *ctx, JSValueConst this_val,
     }
     buf[len] = '\0';
     ESP_LOGI("js", "%s", buf);
+    js_repl_capture(buf);   /* no-op unless a REPL eval is running */
     return JS_UNDEFINED;
 }
 
 void app_loop(void) {
+    /* Feature-batch services that ride the main loop:
+     * - freeze-watchdog heartbeat (reboots if the loop ever stalls)
+     * - debounced settings save
+     * - TCP REPL: evaluate queued lines on THIS task (QuickJS is
+     *   single-threaded — the REPL server task never touches it) */
+    js_watchdog_beat();
+    js_settings_tick();
+    js_repl_poll();
+
     /* Process any pending JS jobs (e.g. promises, async callbacks) */
     JSContext *cur_ctx;
     while (1) {
@@ -256,6 +283,10 @@ void app_loop(void) {
 }
 
 void app_main(void) {
+    /* Log ring buffer FIRST — captures every later log line for the
+     * web configurator's live console. */
+    js_logbuf_init();
+
     ESP_LOGI(TAG, "M5Stack QuickJS OS starting...");
 
     /* Full 8 MB PSRAM: log the memory map and verify the bank-switched
@@ -273,10 +304,16 @@ void app_main(void) {
     /* Initialize LittleFS storage partition */
     js_storage_init();
 
+    /* Persistent settings (/storage/settings.json) — after storage. */
+    js_settings_init();
+
     /* I2C bus + boot-time device scan (diagnostic log) */
     js_i2c_hw_init();
 
     js_transfer_start();
+
+    /* mDNS: answer m5fire.local -> current STA IP (updates on connect). */
+    js_mdns_init();
 
     /* Auto-connect Wi-Fi at boot if /storage/wifi.json exists (async). */
     js_wifi_boot_connect();
@@ -289,6 +326,10 @@ void app_main(void) {
 
     /* Boot QuickJS and load default app */
     init_quickjs();
+
+    /* Freeze watchdog (arms on the first loop beat) + network REPL. */
+    js_watchdog_init();
+    js_repl_start();
 
     ESP_LOGI(TAG, "System ready — running JS apps");
 

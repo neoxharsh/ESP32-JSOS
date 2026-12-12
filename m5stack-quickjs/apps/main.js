@@ -10,6 +10,7 @@
 //  - If an app throws, we log it and return to the menu.
 
 var apps = ["battery", "calendar", "volume", "gui", "netclock",
+            "rgbtest", "weather", "webshow", "wavrec",
             "displaybench", "starfield", "plasma", "rain", "orbit",
             "pendulum", "life", "balls", "fire", "fractal",
             "neopixel", "imu", "mag", "audio", "wifiscan",
@@ -111,6 +112,7 @@ function drawMenu() {
     var page = Math.floor(selected / PAGE_SIZE);
 
     display.setText(12, 10, "M5OS - App Launcher [" + (page + 1) + "/" + pages + "]", 0x07FF);
+    display.setText(230, 10, menuClock(), 0xFFE0);   // live HH:MM:SS
     display.drawLine(6, 28, display.width - 7, 28, 0x07FF);
 
     var first = page * PAGE_SIZE;
@@ -131,5 +133,23 @@ function drawMenu() {
     display.flush();
 }
 
+function p2(v) { return v < 10 ? "0" + v : "" + v; }
+
+// Live clock for the menu header. The Fire has no RTC battery, so an
+// unsynced clock reads 1970 — show dashes until time is sane (> 2020).
+function menuClock() {
+    var n = time.now();
+    if (n.y < 2020) return "--:--:--";
+    return p2(n.h) + ":" + p2(n.mi) + ":" + p2(n.s);
+}
+
 console.log("M5OS menu booting...");
 console.log("Display:", display.width, "x", display.height);
+
+// Kiosk mode: settings.bootApp auto-launches an app at boot ("" = menu).
+// If the app fails to start, runApp leaves us in the menu — safe.
+var _bootApp = settings.get("bootApp");
+if (typeof _bootApp === "string" && _bootApp.length) {
+    console.log("bootApp:", _bootApp);
+    runApp(_bootApp);
+}

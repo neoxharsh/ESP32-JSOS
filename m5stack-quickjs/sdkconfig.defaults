@@ -8,7 +8,9 @@ CONFIG_ESP_HTTPD_ENABLE=n
 # FatFS: long-file-name support (8.3-only broke e.g. displaybench.js uploads)
 CONFIG_FATFS_LFN_HEAP=y
 # lwIP sockets: 4 was too few for the http server (3 internal) + file manager
-CONFIG_LWIP_MAX_SOCKETS=8
+# Dec 12: 16 for the feature batch (httpd 3+2, net.get/post 1, REPL 2,
+# MQTT 2, mDNS 1, OTA upload 1 + headroom)
+CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_FREERTOS_HZ=100
 
 # ---- IRAM pressure relief (must stay — iram0_0_seg overflows without) --

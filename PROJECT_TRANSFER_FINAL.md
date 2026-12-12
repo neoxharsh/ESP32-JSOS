@@ -305,20 +305,36 @@ working one line by line.
   **auto-connects at boot** when that file exists (and applies `tz`)
 - `loadConfig()` — `{ssid, tz, hasPass}` or null
 
-### `net` — HTTP client helpers (raw lwip sockets; needs STA connected)
-- `get(url, timeoutMs?)` — HTTP/1.0 GET → `{ok, status, body, bytes, ms}` or
-  `{ok:false, error}`; body capped at 8 KB; http:// only (no TLS)
+### `net` — HTTP client (esp_http_client; **HTTP + HTTPS**; needs STA connected)
+- `get(url, timeoutMs?)` — GET → `{ok, status, body, bytes, ms}` or
+  `{ok:false, error}`; body capped at 16 KB; timeout default 5 s (max 20 s —
+  freeze watchdog is 45 s)
+- `post(url, body, contentType?, timeoutMs?)` — POST (default content type
+  `application/octet-stream`) → same result shape
+- `getJSON(url, timeoutMs?)` — GET + `JSON.parse(body)` →
+  `{ok, data, status, ms, error?}` (`data` = parsed object or null)
 - `tcping(host, port?, timeoutMs?)` — TCP connect time → `{ok, ms}` or
-  `{ok:false, error}` (ICMP would need raw sockets; this is the latency proxy)
+  `{ok:false, error}` (latency proxy; ICMP needs raw sockets)
+- ⚠ No CA verification (no certificate bundle in this build) — fine for
+  public JSON APIs; never send secrets over it.
+- v17 note: HTTPS works (weather.js uses Open-Meteo). TLS needs ~50 KB
+  transient internal RAM — on OOM the call returns `{ok:false}` gracefully.
 
-### Web file manager (http://192.168.4.1/ — AP `M5Stack-QuickJS`/`quickjs123`)
-Browse `/storage`, upload files **and folders** (structure preserved), delete,
-configure Wi-Fi boot-connect, view STA status, reboot. JSON API behind it:
+### Web configurator (http://192.168.0.x/ or **http://m5fire.local/** — AP `M5Stack-QuickJS`/`quickjs123` @ 192.168.4.1)
+Five tabs: **Files** (browse/upload/download/rename/mkdir/delete),
+**Config** (Wi-Fi boot-connect + settings.json editor), **Device** (status,
+CPU/heap health, LED bar control, tone test, reboot), **Logs** (live serial
+tail), **OTA** (firmware upload + backup download). JSON API behind it:
 `GET /api/list?path=<rel>`, `POST /api/upload?path=<dir>&name=<rel>`,
-`POST /api/delete?path=<rel>`, `GET|POST /api/wifi`,
-`POST /api/wifi/forget`, `GET /api/status`, `POST /api/reboot`.
-Paths are relative to `/storage`; traversal rejected. Legacy
-`POST /upload?name=<file>` and the serial `PUT` protocol still work.
+`POST /api/delete?path=<rel>`, `GET /api/download?path=<rel>`,
+`POST /api/rename?path=<rel>&name=<new>`, `POST /api/mkdir?path=<rel>`,
+`GET|POST /api/wifi`, `POST /api/wifi/forget`, `GET /api/status`,
+`GET|POST /api/settings`, `GET /api/logs?since=<n>`, `GET /api/sys`,
+`POST /api/cmd` (`{type:"led",r,g,b}` / `{type:"ledoff"}` /
+`{type:"tone",freq,ms}` — freq 0 stops), `GET /api/ota/status`,
+`POST /api/ota` (body = .bin image), `GET /api/firmware/backup`,
+`POST /api/reboot`. Paths relative to `/storage`; traversal rejected.
+Legacy `POST /upload?name=<file>` and the serial `PUT` protocol still work.
 
 ### `ble` — Bluetooth LE (NimBLE; stack starts lazily on first use)
 - `init()` / `ready()`
@@ -326,6 +342,55 @@ Paths are relative to `/storage`; traversal rejected. Legacy
 - `scanResults()` — `[{address, rssi, name}, ...]` or null
 - `connect("AA:BB:CC:DD:EE:FF")` / `disconnect()`
 - `status()` — `{state: off|ready|scanning|connected, address}`
+
+### v17 feature batch (Dec 12) — new modules
+- `settings` — persistent `/storage/settings.json`:
+  `get(key)`, `set(key, val)` (debounced save), `all()`, `save()`.
+  Keys: `bootApp` (kiosk auto-launch, ""=menu), `autoNtp` (bool),
+  `ntpServer`, `volume`, `ledBrightness`, `weatherName/Lat/Lon`.
+  Web-editable in the Config tab.
+- `fs` — file helpers (relative paths → `/storage`, absolute pass through):
+  `readText(p)` (256 KB cap), `writeText(p, s)`, `appendText(p, s)`,
+  `exists(p)`, `remove(p)`, `size(p)`, `list(dir?)`, `mkdir(p)`.
+- `sd` — microSD (CS=4, SCK/MOSI shared with LCD → **bus handover**):
+  `mount()` (LCD display PAUSES while mounted — panel holds last frame),
+  `unmount()` (display resumes), `mounted()`, `info()` →
+  `{totalMB, freeMB}`, `list(dir?)`, `readText(p)`, `writeText(p, s)`,
+  `exists(p)`, `remove(p)`, `mkdir(p)`. File ops require a prior mount().
+- `mqtt` — MQTT client (IDF esp-mqtt): `setup(broker, port?, clientId?,
+  user?, pass?)`, `status()` → `{connected, broker, port, dropped}`,
+  `subscribe(topic, qos?)`, `unsubscribe(topic)`, `publish(topic, payload,
+  retain?)` → queued bytes, `poll()` → `{topic, payload}|null` (**call
+  every loop** — events are queued by the MQTT task, drained here),
+  `stop()`. Messages > buffer arrive as several poll() entries.
+- `temp` — ⚠ **stub**: the classic ESP32-D0WDQ6 has no reachable
+  temperature sensor in IDF 5.3 (both drivers gated behind
+  `CONFIG_SOC_TEMP_SENSOR_SUPPORTED`, which this chip lacks). `read()`
+  throws; `/api/sys` reports `"temp": null`. Hall sensor: same situation
+  (registers exist, no readout path) — the BMM150 mag covers magnets.
+- `watchdog` — freeze protection: `beat()` (manual kick for >45 s
+  blocking ops), `status()` → `{beats, silentMs, timeoutMs}`. The C loop
+  beats automatically; 45 s of silence → logged reboot.
+- `audio` additions — `recordStart(file?, rateHz?, maxSec?, shift?)`
+  (default record.wav @ 11025 Hz, 30 s, shift 4; 8-bit PCM mono),
+  `recordStop()`, `recording()`, `recordLevel()` (0..100, -1 idle),
+  `recordInfo()` → `{recording, file, samples, seconds, rate}`,
+  `playWav(file)` (8/16-bit PCM mono). `stop()`/`playing()` cover both
+  tone and WAV. `micRead`/`micLevel` return -1 while recording.
+- `time` addition — auto-NTP after every Wi-Fi connect (settings-gated,
+  6 h re-sync); `js_time_sync_core()` is the C-callable NTP exchange.
+
+### Network services (beyond HTTP)
+- **mDNS**: `m5fire.local` → current STA IP (custom responder; this IDF
+  has no mdns component). Updates on connect/disconnect.
+- **TCP REPL**: `nc <fire-ip> 3333` — line-based JavaScript console.
+  Evaluated on the main task (QuickJS is single-threaded); console.log
+  output is captured into the response. `exit`/`quit` closes.
+- **OTA**: `POST /api/ota` streams a .bin into the inactive slot
+  (ota_0/ota_1, 2.5 MB each), verifies the image checksum, marks it
+  bootable, reboots. `GET /api/firmware/backup` downloads the running
+  image. `factory` + `storage` keep their original addresses — installs
+  upgrade in place.
 
 ---
 
