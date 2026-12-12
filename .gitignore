@@ -1,0 +1,12 @@
+# Agent / tooling / cache directories — not part of the project
+.agents/
+.aws/
+.cache/
+.codex/
+.local/
+.vscode/
+
+# OS / editor clutter
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS "main.c"
+         "quickjs.c"
+         "cutils.c"
+         "libregexp.c"
+         "libunicode.c"
+         "libbf.c"
+         "js_app_loader.c"
+         "js_transfer.c"
+         "js_display.c"
+         "js_input.c"
+    INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}" ".."
+    REQUIRES esp_timer esp_lcd driver fatfs wear_levelling nvs_flash esp_wifi esp_netif esp_event esp_http_server
+)
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE CONFIG_MALLOC_USABLE_SIZE=0)
+
+# QuickJS needs math library
+target_link_libraries(${COMPONENT_TARGET} INTERFACE "-lm")
+
+# Exclude libc-dependent module (not needed on ESP32 — we use LittleFS)
+set_source_files_properties(quickjs-libc.c PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# Disable -Werror for QuickJS source files (format specifier warnings on Xtensa)
+set_source_files_properties(
+    quickjs.c cutils.c libregexp.c libunicode.c libbf.c
+    PROPERTIES COMPILE_OPTIONS "-Wno-error=all;-Wno-error=format=;-Wno-format;-Wno-error=return-type;-Wno-error=implicit-fallthrough;-Wno-error=incompatible-pointer-types;-Wno-error=cast-function-type;-Wno-error=unused-but-set-variable")
+
+# The vendored QuickJS sources are not compatible with ESP-IDF's global -Werror=all.
+target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wno-error;-include${CMAKE_CURRENT_SOURCE_DIR}/compat.h>)

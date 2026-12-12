@@ -1,0 +1,25 @@
+// ... existing code ...
+    spi_bus_config_t bus_cfg = {
+        .mosi_io_num      = PIN_NUM_MOSI,
+        .miso_io_num      = -1,
+      .sclk_io_num      = PIN_NUM_SCK,
+        .quadwp_io_num    = -1,
+        .quadhd_io_num    = -1,
+      .quadcs_io_num    = -1,
+    };
+
+  spi_bus_inst_t *spi_host = spi_bus_add(NULL, &bus_cfg);
+    /* LCD panel IO */
+    esp_lcd_panel_io_spi_config_t io_cfg = {
+        .cs_gpio_num     = GPIO_NUM_14,   /* M5Stack Fire LCD CS */
+        .lcd_cmd_bits    = 8,
+        .lcd_param_bits  = 8,
+        .dc_gpio_num     = GPIO_NUM_27,    /* M5Stack Fire LCD DC */
+        .spi_mode        = 0,             /* M5Stack Arduino driver */
+        .pclk_hz         = 40000000,      /* 40 MHz SPI clock */
+      .trans_queue_depth = 8,
+        .on_color_trans_done = display_color_done_cb,
+    };
+
+  // ... existing code ...
+

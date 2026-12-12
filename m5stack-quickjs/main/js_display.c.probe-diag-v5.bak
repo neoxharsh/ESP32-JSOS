@@ -1,0 +1,359 @@
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include "freertos/FreeRTOS.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_vendor.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_ili9341.h"
+
+#include "js_display.h"
+
+#ifndef countof
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
+#endif
+
+JSValue js_display_flush(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+
+/* LCD panel configuration */
+#define PIN_NUM_MOSI 23
+#define PIN_NUM_SCK  18
+#define PIN_NUM_CS   14
+#define PIN_NUM_DC   27
+#define PIN_NUM_RST  33  /* M5Stack Fire LCD reset line — must be driven, else panel stays in reset */
+
+#define DISP_W 320
+#define DISP_H 240
+#define PIN_NUM_BL   32  /* M5Stack Fire backlight control */
+
+static const char *TAG = "js_display";
+
+/* Framebuffer (RGB565, landscape 320x240), allocated in PSRAM */
+static uint16_t *g_fb = NULL;
+static uint16_t *g_dma_buf = NULL;  /* internal-RAM DMA bounce buffer */
+static esp_lcd_panel_io_handle_t g_io = NULL;
+#define FLUSH_CHUNK_LINES 40
+static esp_lcd_panel_handle_t g_panel = NULL;
+
+void display_color_done_cb(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
+{
+    ESP_LOGD(TAG, "Color transmission completed");
+}
+
+/* === ILI9342C vendor sequence (from M5Stack M5GFX Panel_ILI9342.hpp) ===
+ * CRITICAL: must start with SETEXTC (0xC8) to unlock vendor commands,
+ * otherwise every subsequent command is silently ignored (white screen). */
+static const uint8_t c_setextc[] = {0xFF, 0x93, 0x42};
+static const uint8_t c_c0[]      = {0x12, 0x12};
+static const uint8_t c_c1[]      = {0x03};
+static const uint8_t c_c5[]      = {0xF2};
+static const uint8_t c_b0[]      = {0xE0};
+static const uint8_t c_f6[]      = {0x01, 0x00, 0x00};
+static const uint8_t c_e0[]      = {0x00,0x0C,0x11,0x04,0x11,0x08,0x37,0x89,0x4C,0x06,0x0C,0x0A,0x2E,0x34,0x0F};
+static const uint8_t c_e1[]      = {0x00,0x0B,0x11,0x05,0x13,0x09,0x33,0x67,0x48,0x07,0x0E,0x0B,0x2E,0x33,0x0F};
+static const uint8_t c_b6[]      = {0x08, 0x82, 0x1D, 0x04};
+
+static const ili9341_lcd_init_cmd_t m5stack_fire_init_cmds[] = {
+    {0xC8, c_setextc, 3, 0}, /* SETEXTC: unlock vendor commands */
+    {0xC0, c_c0, 2, 0},      /* Power control 1 */
+    {0xC1, c_c1, 1, 0},      /* Power control 2 */
+    {0xC5, c_c5, 1, 0},      /* VCOM control */
+    {0xB0, c_b0, 1, 0},
+    {0xF6, c_f6, 3, 0},
+    {0xE0, c_e0, 15, 0},     /* Positive gamma */
+    {0xE1, c_e1, 15, 0},     /* Negative gamma */
+    {0xB6, c_b6, 4, 0},      /* Display function control */
+};
+
+/* === ILI9342E vendor sequence (newer Fire/Core2 units) — different
+ * command set, unlocked via 0xDD instead of 0xC8. === */
+static const uint8_t e_dd[] = {0x01};
+static const uint8_t e_d5[] = {0x00};
+static const uint8_t e_b1[] = {0x22};
+static const uint8_t e_c8[] = {0x38};
+static const uint8_t e_cb[] = {0x1C};
+static const uint8_t e_c9[] = {0x1A};
+static const uint8_t e_ca[] = {0x1A};
+static const uint8_t e_b7[] = {0x5A, 0x41, 0x11, 0x19};
+static const uint8_t e_e4[] = {0x04,0x08,0x11,0x06,0x12,0x07,0x3A,0x76,0x47,0x07,0x0F,0x0A,0x11,0x19,0x05};
+static const uint8_t e_e5[] = {0x02,0x03,0x07,0x06,0x12,0x07,0x36,0x5F,0x48,0x06,0x10,0x0C,0x16,0x14,0x09};
+
+static const ili9341_lcd_init_cmd_t m5stack_fire_init_cmds_e[] = {
+    {0xDD, e_dd, 1, 0},  /* SETEXTC-E: unlock vendor commands */
+    {0xD5, e_d5, 1, 0},
+    {0xB1, e_b1, 1, 0},
+    {0xC8, e_c8, 1, 0},  /* Power Control 3 (VCOM) */
+    {0xCB, e_cb, 1, 0},
+    {0xC9, e_c9, 1, 0},
+    {0xCA, e_ca, 1, 0},
+    {0xB7, e_b7, 4, 0},
+    {0xE4, e_e4, 15, 0}, /* Positive gamma */
+    {0xE5, e_e5, 15, 0}, /* Negative gamma */
+};
+
+/* Try one panel configuration. cfg param: bit0 = SPI mode 3 (else 0),
+ * bit1 = use ILI9342E sequence (else ILI9342C). Returns ESP_OK on success;
+ * leaves g_io/g_panel set (caller deletes them when probing). */
+static esp_err_t try_panel_config(int cfg, bool invert)
+{
+    int spi_mode = (cfg & 1) ? 3 : 0;
+    const ili9341_lcd_init_cmd_t *seq = (cfg & 2) ? m5stack_fire_init_cmds_e
+                                                  : m5stack_fire_init_cmds;
+    esp_lcd_panel_io_spi_config_t io_cfg = {
+        .cs_gpio_num = PIN_NUM_CS,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+        .dc_gpio_num = PIN_NUM_DC,
+        .spi_mode = spi_mode,
+        .pclk_hz = 10 * 1000 * 1000,
+        .trans_queue_depth = 10,
+        .on_color_trans_done = display_color_done_cb,
+    };
+
+    esp_err_t err = esp_lcd_new_panel_io_spi(SPI2_HOST, &io_cfg, &g_io);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "panel IO create failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    size_t n_cmds = (cfg & 2) ? countof(m5stack_fire_init_cmds_e)
+                              : countof(m5stack_fire_init_cmds);
+    ili9341_vendor_config_t vendor_cfg = {
+        .init_cmds = seq,
+        .init_cmds_size = n_cmds,
+    };
+    esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = PIN_NUM_RST,
+        .rgb_endian = LCD_RGB_ENDIAN_BGR,
+        .bits_per_pixel = 16,
+        .vendor_config = &vendor_cfg,
+    };
+
+    err = esp_lcd_new_panel_ili9341(g_io, &panel_config, &g_panel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "panel create failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_lcd_panel_init(g_panel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "panel init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    esp_lcd_panel_swap_xy(g_panel, true);
+    esp_lcd_panel_mirror(g_panel, true, false);
+    esp_lcd_panel_invert_color(g_panel, invert);
+    esp_lcd_panel_disp_on_off(g_panel, true);
+
+    /* Fill the screen solid red (with invert=on it appears as cyan) */
+    if (g_dma_buf) {
+        for (int i = 0; i < DISP_W * FLUSH_CHUNK_LINES; i++) g_dma_buf[i] = 0xF800;
+        for (int y = 0; y < DISP_H; y += FLUSH_CHUNK_LINES) {
+            int lines = (DISP_H - y < FLUSH_CHUNK_LINES) ? (DISP_H - y) : FLUSH_CHUNK_LINES;
+            esp_lcd_panel_draw_bitmap(g_panel, 0, y, DISP_W, y + lines, g_dma_buf);
+        }
+    }
+    return err;
+}
+
+static void delete_panel_config(void)
+{
+    if (g_panel) { esp_lcd_panel_del(g_panel); g_panel = NULL; }
+    if (g_io)    { esp_lcd_panel_io_del(g_io); g_io = NULL; }
+    vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+#define FW_DISPLAY_VER 5  /* bumped each diagnostic revision; BLINKS = version */
+
+void js_display_hw_init(void)
+{
+    ESP_LOGI(TAG, "Initializing LCD display hardware...");
+    ESP_LOGI(TAG, "========================================");
+    ESP_LOGI(TAG, "  DISPLAY DIAG FW v%d  (build %s %s)", FW_DISPLAY_VER, __DATE__, __TIME__);
+    ESP_LOGI(TAG, "========================================");
+
+    /* Version signal: blink the backlight FW_DISPLAY_VER times.
+     * Visible even if the panel itself is unresponsive. */
+    js_display_backlight_on();
+    for (int i = 0; i < FW_DISPLAY_VER; i++) {
+        gpio_set_level(PIN_NUM_BL, 0);
+        vTaskDelay(pdMS_TO_TICKS(180));
+        gpio_set_level(PIN_NUM_BL, 1);
+        vTaskDelay(pdMS_TO_TICKS(180));
+    }
+    ESP_LOGI(TAG, "Version blink done (%d)", FW_DISPLAY_VER);
+
+    /* SPI bus configuration */
+    spi_bus_config_t bus_cfg = {
+        .mosi_io_num = PIN_NUM_MOSI,
+        .miso_io_num = -1,
+        .sclk_io_num = PIN_NUM_SCK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+    };
+
+    if (spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize SPI bus");
+        return;
+    }
+
+    /* DMA bounce buffer for flushes */
+    g_dma_buf = heap_caps_malloc(DISP_W * FLUSH_CHUNK_LINES * sizeof(uint16_t), MALLOC_CAP_DMA);
+    if (!g_dma_buf) {
+        ESP_LOGE(TAG, "Failed to allocate DMA bounce buffer!");
+    }
+
+    /* === PANEL PROBE MODE ===
+     * Cycles: {ILI9342C seq, ILI9342E seq} x {SPI mode 0, 3}, 5s each.
+     * Watch the screen: a solid RED or CYAN phase identifies the config.
+     * Logs each phase to serial. Loops until power-cycled. */
+    const char *names[4] = {"ILI9342C/spi0", "ILI9342C/spi3", "ILI9342E/spi0", "ILI9342E/spi3"};
+    while (1) {
+        for (int p = 0; p < 4; p++) {
+            ESP_LOGI(TAG, ">>> PROBE v%d: %s — screen should show RED/CYAN now (5s)", FW_DISPLAY_VER, names[p]);
+            if (try_panel_config(p /* encodes mode(0/3) and seq via >=2 */, false) == ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
+            delete_panel_config();
+        }
+    }
+}
+
+/* Turn on the backlight (GPIO 32 on M5Stack Fire) — called from app init
+ * after the panel probe selects a configuration. Not used in probe mode. */
+void js_display_backlight_on(void)
+{
+    gpio_config_t bl_conf = {
+        .pin_bit_mask = 1ULL << PIN_NUM_BL,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&bl_conf));
+    gpio_set_level(PIN_NUM_BL, 1);
+}
+
+/* Flush the PSRAM framebuffer to the panel in chunks through the
+ * DMA-capable internal bounce buffer (ESP32 SPI DMA can't touch PSRAM). */
+void js_display_hw_flush(void)
+{
+    if (!g_panel || !g_fb) return;
+
+    if (g_dma_buf) {
+        for (int y = 0; y < DISP_H; y += FLUSH_CHUNK_LINES) {
+            int lines = (DISP_H - y < FLUSH_CHUNK_LINES) ? (DISP_H - y) : FLUSH_CHUNK_LINES;
+            memcpy(g_dma_buf, &g_fb[y * DISP_W], lines * DISP_W * sizeof(uint16_t));
+            esp_err_t err = esp_lcd_panel_draw_bitmap(g_panel, 0, y, DISP_W, y + lines, g_dma_buf);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "draw_bitmap failed at y=%d: %s", y, esp_err_to_name(err));
+                return;
+            }
+        }
+    } else {
+        /* No bounce buffer available — attempt direct flush (likely fails on PSRAM) */
+        esp_err_t err = esp_lcd_panel_draw_bitmap(g_panel, 0, 0, DISP_W, DISP_H, g_fb);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "draw_bitmap failed: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static inline void fb_set_pixel(int x, int y, uint16_t color)
+{
+    if (x < 0 || y < 0 || x >= DISP_W || y >= DISP_H) return;
+    g_fb[y * DISP_W + x] = color;
+}
+
+int js_display_width(void)
+{
+    return DISP_W;
+}
+
+int js_display_height(void)
+{
+    return DISP_H;
+}
+
+/* ---- JS drawing bindings ---- */
+
+/* display.clear([color]) */
+static JSValue js_display_clear(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    uint32_t color = 0;
+    if (argc >= 1) JS_ToInt32(ctx, (int *)&color, argv[0]);
+    if (g_fb) {
+        for (int i = 0; i < DISP_W * DISP_H; i++) g_fb[i] = (uint16_t)color;
+    }
+    return JS_UNDEFINED;
+}
+
+/* display.fillRect(x, y, w, h, color) */
+static JSValue js_display_fill_rect(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int x, y, w, h;
+    uint32_t color = 0;
+    if (argc < 5 ||
+        JS_ToInt32(ctx, &x, argv[0]) || JS_ToInt32(ctx, &y, argv[1]) ||
+        JS_ToInt32(ctx, &w, argv[2]) || JS_ToInt32(ctx, &h, argv[3]) ||
+        JS_ToInt32(ctx, (int *)&color, argv[4]))
+        return JS_ThrowTypeError(ctx, "fillRect(x, y, w, h, color)");
+    if (!g_fb) return JS_UNDEFINED;
+    for (int py = y; py < y + h; py++)
+        for (int px = x; px < x + w; px++)
+            fb_set_pixel(px, py, (uint16_t)color);
+    return JS_UNDEFINED;
+}
+
+/* display.fillCircle(cx, cy, r, color) */
+static JSValue js_display_fill_circle(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int cx, cy, r;
+    uint32_t color = 0;
+    if (argc < 4 ||
+        JS_ToInt32(ctx, &cx, argv[0]) || JS_ToInt32(ctx, &cy, argv[1]) ||
+        JS_ToInt32(ctx, &r, argv[2]) || JS_ToInt32(ctx, (int *)&color, argv[3]))
+        return JS_ThrowTypeError(ctx, "fillCircle(cx, cy, r, color)");
+    if (!g_fb) return JS_UNDEFINED;
+    for (int dy = -r; dy <= r; dy++) {
+        int span = (int)sqrtf((float)(r * r - dy * dy));
+        for (int dx = -span; dx <= span; dx++)
+            fb_set_pixel(cx + dx, cy + dy, (uint16_t)color);
+    }
+    return JS_UNDEFINED;
+}
+
+void js_display_init(JSContext *ctx)
+{
+    /* Register display functions with QuickJS */
+    JSValue display_obj = JS_NewObject(ctx);
+
+    static const JSCFunctionListEntry display_funcs[] = {
+        JS_CFUNC_DEF("clear",     0, js_display_clear),
+        JS_CFUNC_DEF("fillRect",  5, js_display_fill_rect),
+        JS_CFUNC_DEF("fillRectangle", 5, js_display_fill_rect),
+        JS_CFUNC_DEF("fillCircle", 4, js_display_fill_circle),
+        JS_CFUNC_DEF("flush",     0, js_display_flush),
+    };
+    JS_SetPropertyFunctionList(ctx, display_obj, display_funcs, countof(display_funcs));
+
+    /* Add properties for display dimensions */
+    JS_SetPropertyStr(ctx, display_obj, "width", JS_NewInt32(ctx, DISP_W));
+    JS_SetPropertyStr(ctx, display_obj, "height", JS_NewInt32(ctx, DISP_H));
+
+    /* Expose to global context */
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "display", display_obj);
+    JS_FreeValue(ctx, global);
+}
+
+JSValue js_display_flush(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    js_display_hw_flush();
+    return JS_UNDEFINED;
+}
