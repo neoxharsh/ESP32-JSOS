@@ -10,3 +10,5 @@
 .DS_Store
 *.swp
 *~
+# Stray build dir from a mistyped idf.py invocation
+m5stack-quickjs/115200/

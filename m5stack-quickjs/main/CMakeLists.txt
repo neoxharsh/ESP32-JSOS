@@ -4,13 +4,28 @@ idf_component_register(
          "cutils.c"
          "libregexp.c"
          "libunicode.c"
-         "libbf.c"
+         # libbf.c omitted: only used when CONFIG_BIGNUM=y (off here; it also
+         # fails -Os uninitialized-variable checks). Re-add if enabling bignum.
          "js_app_loader.c"
          "js_transfer.c"
          "js_display.c"
          "js_input.c"
+         "js_mem.c"
+         "js_i2c.c"
+         "js_spi.c"
+         "js_neopixel.c"
+         "js_imu.c"
+         "js_mag.c"
+         "js_audio.c"
+         "js_power.c"
+         "js_time.c"
+         "js_wifi.c"
+         "js_net.c"
+         "js_ble.c"
     INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}" ".."
     REQUIRES esp_timer esp_lcd driver fatfs wear_levelling nvs_flash esp_wifi esp_netif esp_event esp_http_server
+             heap esp_psram lwip json
+             esp_driver_i2c esp_driver_spi esp_driver_rmt esp_driver_dac esp_adc bt
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE CONFIG_MALLOC_USABLE_SIZE=0)

@@ -5,10 +5,63 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESP_HTTPD_ENABLE=n
-CONFIG_LWIP_MAX_SOCKETS=4
+# FatFS: long-file-name support (8.3-only broke e.g. displaybench.js uploads)
+CONFIG_FATFS_LFN_HEAP=y
+# lwIP sockets: 4 was too few for the http server (3 internal) + file manager
+CONFIG_LWIP_MAX_SOCKETS=8
 CONFIG_FREERTOS_HZ=100
+
+# ---- IRAM pressure relief (must stay — iram0_0_seg overflows without) --
+# WiFi "IRAM optimization" moves driver/ISR code into IRAM; with the display
+# driver + QuickJS bindings the ESP32's first IRAM bank overflows by ~300 B
+# when it is enabled. Kept off deliberately (was a manual sdkconfig tweak
+# until Dec 12 — now persisted here so regeneration can't lose it).
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+# Interrupt-watchdog timeout: 300 ms in the proven-working configuration.
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=300
+
+# ---- PSRAM: put QuickJS on external RAM -----------------------------
+# The M5Stack Fire is specified with 8 MB quad PSRAM, but this unit's chip
+# is detected as 4 MB by the IDF driver ("Found 4MB PSRAM device"). The
+# ESP32 MMU maps at most 4 MB anyway, so the whole detected PSRAM is
+# exposed to the heap below; QuickJS is routed onto it via main/js_mem.c.
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_USE_MALLOC=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
-CONFIG_SPIRAM_HEAP_SIZE=8388608
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_40M=y
+# PSRAM is reachable only via heap_caps_malloc(..., MALLOC_CAP_SPIRAM);
+# plain malloc() stays in internal RAM (deterministic system behavior).
+# QuickJS gets PSRAM through its custom allocator in main/js_mem.c
+# (JS_NewRuntime2, PSRAM-first with internal fallback).
+# NOTE: do NOT also set CONFIG_SPIRAM_USE_MALLOC here — it is a mutually
+# exclusive choice and previously left this file self-contradictory.
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+# Bank switching (esp_himem, >4 MiB PSRAM) is deliberately DISABLED:
+#  1. This Fire unit's PSRAM chip is detected as 4 MB (boot log:
+#     "esp_psram: Found 4MB PSRAM device"), so there is nothing beyond
+#     the 4 MB address window to switch in.
+#  2. ESP-IDF v5.3 bug: the bank-switch reservation only shrinks
+#     regions_to_heap[].size (a log-only field) — NOT .vaddr_end, which
+#     is what the PSRAM heap is registered with. The heap therefore spans
+#     the full 4 MB *including* the himem window, so any esp_himem_map()
+#     overwrites live heap metadata (this crash-looped the device when a
+#     boot-time himem self-test used the API — tlsf insert_free_block
+#     assert). Re-enable only on a verified 8 MB chip AND with an IDF
+#     where the reservation is honored; see PROJECT_TRANSFER_FINAL.md §8.
+# CONFIG_SPIRAM_BANKSWITCH_ENABLE is not set
+CONFIG_SPIRAM_MEMTEST=y
+
+# ---- Bluetooth LE (NimBLE) — for the JS `ble` module -----------------
+# Lazy-initialized in firmware (stack only starts when a JS app calls
+# ble.init()/startScan()), but the stack must be compiled in. NimBLE is
+# the lighter of the two stacks (~45 KB internal RAM when active).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BTDM_CTRL_BLE_MAX_CONN=1
+# -Og (the IDF default, used until Dec 12) leaves no room for the BT
+# controller's fixed IRAM footprint; -Os frees ~10 KB of iram0_0_seg and
+# makes the JS loop faster too.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

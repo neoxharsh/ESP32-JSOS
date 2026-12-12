@@ -63,6 +63,37 @@ static void js_deploy_embedded_apps(void) {
     }
 }
 
+/* Deploy only the embedded apps whose target file is missing from storage.
+ * This lets newly added firmware apps appear on existing volumes without
+ * touching user-uploaded files (unlike js_deploy_embedded_apps, which
+ * overwrites everything). */
+static void js_deploy_missing_apps(void) {
+    for (size_t i = 0; i < embedded_apps_count; i++) {
+        const embedded_app_t *app = &embedded_apps[i];
+        char path[96];
+
+        if (strcmp(app->filename, "main.js") == 0) {
+            snprintf(path, sizeof(path), "/storage/%s", app->filename);
+        } else {
+            snprintf(path, sizeof(path), "/storage/apps/%s", app->filename);
+        }
+        if (access(path, F_OK) == 0) continue;   /* already present — keep it */
+
+        FILE *f = fopen(path, "wb");
+        if (!f) {
+            ESP_LOGE(TAG, "Failed to open %s for deployment (errno=%d: %s)", path, errno, strerror(errno));
+            continue;
+        }
+        size_t written = fwrite(app->content, 1, app->size, f);
+        fclose(f);
+        if (written != app->size) {
+            ESP_LOGE(TAG, "Short write to %s: %zu of %zu bytes", path, written, app->size);
+        } else {
+            ESP_LOGI(TAG, "Deployed (was missing): %s (%zu bytes)", path, app->size);
+        }
+    }
+}
+
 /* Built-in fallback app if no filesystem is available */
 static const char *builtin_app = R"(
 
@@ -170,7 +201,7 @@ void js_storage_init(void) {
 
     /* Mount FAT filesystem on the storage partition */
     esp_vfs_fat_mount_config_t mount_cfg = {
-        .max_files      = 4,
+        .max_files      = 8,
         .format_if_mount_failed = true,
         .allocation_unit_size = 4 * 1024,
     };
@@ -223,6 +254,9 @@ void js_storage_init(void) {
                 js_deploy_embedded_apps();
             }
         }
+        /* Self-complete: deploy any embedded apps missing from an existing
+         * volume (new firmware apps appear without a storage wipe). */
+        js_deploy_missing_apps();
     }
 
     /* SELF-HEAL: if the boot app is still missing/invalid after a deploy,

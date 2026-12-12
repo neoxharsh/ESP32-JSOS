@@ -22,6 +22,18 @@
 #include "js_input.h"
 #include "js_app_loader.h"
 #include "js_transfer.h"
+#include "js_mem.h"
+#include "js_i2c.h"
+#include "js_spi.h"
+#include "js_neopixel.h"
+#include "js_imu.h"
+#include "js_mag.h"
+#include "js_audio.h"
+#include "js_power.h"
+#include "js_time.h"
+#include "js_wifi.h"
+#include "js_net.h"
+#include "js_ble.h"
 
 static const char *TAG = "m5stack-quickjs";
 
@@ -29,6 +41,7 @@ static JSValue js_m5stack_millis(JSContext *, JSValueConst, int, JSValueConst *)
 static JSValue js_m5stack_set_loop(JSContext *, JSValueConst, int, JSValueConst *);
 static JSValue js_m5stack_gc(JSContext *, JSValueConst, int, JSValueConst *);
 static JSValue js_m5stack_run_app(JSContext *, JSValueConst, int, JSValueConst *);
+static JSValue js_m5stack_mem_info(JSContext *, JSValueConst, int, JSValueConst *);
 static JSValue js_console_log(JSContext *, JSValueConst, int, JSValueConst *);
 
 /* QuickJS runtime singleton — visible to app_loader for execution */
@@ -38,17 +51,25 @@ JSContext *g_ctx = NULL;
 static void init_quickjs(void) {
     ESP_LOGI(TAG, "Initializing QuickJS runtime...");
 
-    /* Create runtime — PSRAM will be used for allocations */
-    g_rt = JS_NewRuntime();
+    /* Create runtime with the PSRAM-first allocator (js_mem.c): JS heap
+     * allocations go to the Fire's 8 MB PSRAM (heap_caps MALLOC_CAP_SPIRAM)
+     * and fall back to internal RAM only when PSRAM is exhausted. */
+    g_rt = JS_NewRuntime2(&js_mem_quickjs_malloc_funcs, NULL);
     if (!g_rt) {
         ESP_LOGE(TAG, "Failed to create QuickJS runtime");
         abort();
     }
 
-    /* Set a generous memory limit (use ~4MB of PSRAM) */
+    /* JS memory limit: as much of the free PSRAM as we can safely use,
+     * leaving headroom for the rest of the system (filesystem, Wi-Fi,
+     * display buffers, internal-RAM fallback allocations). */
     size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "PSRAM available: %zu bytes", psram_free);
-    JS_SetMemoryLimit(g_rt, 4 * 1024 * 1024);
+    size_t js_limit = (psram_free > 2 * 1024 * 1024)
+                    ? psram_free - (1024 * 1024)   /* leave 1 MB headroom */
+                    : psram_free / 2;
+    ESP_LOGI(TAG, "PSRAM heap free: %zu bytes — QuickJS memory limit: %zu bytes",
+             psram_free, js_limit);
+    JS_SetMemoryLimit(g_rt, js_limit);
     JS_SetGCThreshold(g_rt, 512 * 1024);
 
     g_ctx = JS_NewContext(g_rt);
@@ -61,6 +82,19 @@ static void init_quickjs(void) {
     js_display_init(g_ctx);
     js_input_init(g_ctx);
 
+    /* Hardware peripheral bindings */
+    js_i2c_init(g_ctx);
+    js_spi_init(g_ctx);
+    js_neopixel_init(g_ctx);
+    js_imu_init(g_ctx);
+    js_mag_init(g_ctx);
+    js_audio_init(g_ctx);
+    js_power_init(g_ctx);
+    js_time_init(g_ctx);
+    js_wifi_init(g_ctx);
+    js_net_init(g_ctx);
+    js_ble_init(g_ctx);
+
     /* Also expose a bare 'm5stack' object with millis() etc. */
     JSValue m5stack = JS_NewObject(g_ctx);
     JS_SetPropertyStr(g_ctx, m5stack, "millis",
@@ -71,6 +105,8 @@ static void init_quickjs(void) {
         JS_NewCFunction(g_ctx, js_m5stack_gc, "gc", 0));
     JS_SetPropertyStr(g_ctx, m5stack, "runApp",
         JS_NewCFunction(g_ctx, js_m5stack_run_app, "runApp", 1));
+    JS_SetPropertyStr(g_ctx, m5stack, "memInfo",
+        JS_NewCFunction(g_ctx, js_m5stack_mem_info, "memInfo", 0));
 
     JSValue global = JS_GetGlobalObject(g_ctx);
     JS_SetPropertyStr(g_ctx, global, "m5stack", m5stack);
@@ -91,6 +127,12 @@ static void init_quickjs(void) {
 
 /* Called from JS via setLoop() — runs each frame */
 static JSValue g_loop_func = JS_UNDEFINED;
+/* A loop function replaced from *inside* the running loop must not be freed
+ * immediately: the QuickJS call frame does not own a reference to the
+ * executing function, so freeing it mid-call corrupts the bytecode (device
+ * crash-loops with "invalid opcode"). The free is deferred until the current
+ * frame returns (drained in app_loop). */
+static JSValue g_loop_pending_free = JS_UNDEFINED;
 
 JSValue js_m5stack_millis(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv) {
@@ -102,8 +144,14 @@ JSValue js_m5stack_set_loop(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsFunction(ctx, argv[0])) {
         return JS_ThrowTypeError(ctx, "expected a function");
     }
-    JS_FreeValue(g_ctx, g_loop_func);
+    JSValue old = g_loop_func;
     g_loop_func = JS_DupValue(ctx, argv[0]);
+    if (JS_IsFunction(g_ctx, old)) {
+        JS_FreeValue(g_ctx, g_loop_pending_free);
+        g_loop_pending_free = old;   /* freed after this frame completes */
+    } else {
+        JS_FreeValue(g_ctx, old);
+    }
     ESP_LOGI(TAG, "JS loop function registered");
     return JS_UNDEFINED;
 }
@@ -112,6 +160,14 @@ JSValue js_m5stack_gc(JSContext *ctx, JSValueConst this_val,
                        int argc, JSValueConst *argv) {
     JS_RunGC(g_rt);
     return JS_UNDEFINED;
+}
+
+/* m5stack.memInfo() — PSRAM / bank-switched / internal heap statistics.
+ * See js_mem.c for the field descriptions. */
+static JSValue js_m5stack_mem_info(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return js_mem_info(ctx);
 }
 
 /* m5stack.runApp(name) — evaluate /storage/apps/<name>.js (or /storage/<name>).
@@ -187,6 +243,13 @@ void app_loop(void) {
         JS_FreeValue(g_ctx, ret);
     }
 
+    /* Safe point to release a loop function replaced during the call above
+     * (see g_loop_pending_free). */
+    if (JS_IsFunction(g_ctx, g_loop_pending_free)) {
+        JS_FreeValue(g_ctx, g_loop_pending_free);
+        g_loop_pending_free = JS_UNDEFINED;
+    }
+
     /* Always delay to let display flush and avoid hogging the CPU, 
        even if no JS loop is registered */
     vTaskDelay(pdMS_TO_TICKS(16));  /* ~60 FPS target */
@@ -194,6 +257,10 @@ void app_loop(void) {
 
 void app_main(void) {
     ESP_LOGI(TAG, "M5Stack QuickJS OS starting...");
+
+    /* Full 8 MB PSRAM: log the memory map and verify the bank-switched
+     * (>4 MiB) region before anything else claims memory. */
+    js_mem_init();
 
     /* Initialize NVS (required for WiFi/Bluetooth if needed later) */
     esp_err_t ret = nvs_flash_init();
@@ -205,7 +272,14 @@ void app_main(void) {
 
     /* Initialize LittleFS storage partition */
     js_storage_init();
+
+    /* I2C bus + boot-time device scan (diagnostic log) */
+    js_i2c_hw_init();
+
     js_transfer_start();
+
+    /* Auto-connect Wi-Fi at boot if /storage/wifi.json exists (async). */
+    js_wifi_boot_connect();
 
     /* Initialize display hardware */
     js_display_hw_init();

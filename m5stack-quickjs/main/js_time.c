@@ -1,0 +1,267 @@
+/*
+ * M5Stack QuickJS OS — RTC + SNTP (see js_time.h)
+ */
+
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
+#include <sys/time.h>
+#include "esp_log.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include "lwip/netdb.h"
+
+#include "js_time.h"
+
+#ifndef countof
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
+#endif
+
+static const char *TAG = "js-time";
+
+#define NTP_DEFAULT_SERVER   "pool.ntp.org"
+#define NTP_PORT             123
+#define NTP_TO_EPOCH_BIAS    2208988800u  /* 1900 -> 1970 in SECONDS */
+
+/* Timezone: minutes east of UTC (e.g. Kolkata = +330). Applied manually
+ * (gmtime + offset) so we don't depend on newlib's TZ-string parsing. */
+static int s_tz_minutes = 0;
+
+static void epoch_to_tm(time_t epoch, struct tm *out)
+{
+    time_t local = epoch + (time_t)s_tz_minutes * 60;
+    gmtime_r(&local, out);
+}
+
+static void js_time_set_tz_minutes_impl(int min)
+{
+    if (min < -720) min = -720;
+    if (min > 840) min = 840;          /* +14:00 */
+    s_tz_minutes = min;
+    int h = min / 60, m = min % 60;
+    ESP_LOGI(TAG, "timezone set to UTC%+d:%02d (%d minutes)", h, m, min);
+}
+
+static JSValue tm_to_obj(JSContext *ctx, const struct tm *t, time_t epoch)
+{
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "epoch", JS_NewInt64(ctx, (int64_t)epoch));
+    JS_SetPropertyStr(ctx, obj, "y",  JS_NewInt32(ctx, t->tm_year + 1900));
+    JS_SetPropertyStr(ctx, obj, "mo", JS_NewInt32(ctx, t->tm_mon + 1));
+    JS_SetPropertyStr(ctx, obj, "d",  JS_NewInt32(ctx, t->tm_mday));
+    JS_SetPropertyStr(ctx, obj, "h",  JS_NewInt32(ctx, t->tm_hour));
+    JS_SetPropertyStr(ctx, obj, "mi", JS_NewInt32(ctx, t->tm_min));
+    JS_SetPropertyStr(ctx, obj, "s",  JS_NewInt32(ctx, t->tm_sec));
+    JS_SetPropertyStr(ctx, obj, "wd", JS_NewInt32(ctx, t->tm_wday)); /* 0 = Sunday */
+    return obj;
+}
+
+static JSValue js_time_now(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    time_t epoch = time(NULL);
+    struct tm t;
+    epoch_to_tm(epoch, &t);
+    return tm_to_obj(ctx, &t, epoch);
+}
+
+static JSValue js_time_epoch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return JS_NewInt64(ctx, (int64_t)time(NULL));
+}
+
+/* Local-time struct tm -> UTC epoch seconds (portable; newlib here lacks
+ * timegm). Howard Hinnant's "days from civil" algorithm. */
+static time_t tm_to_epoch_utc(const struct tm *t)
+{
+    int64_t y = t->tm_year + 1900;
+    int64_t m = t->tm_mon + 1;
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + t->tm_mday - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    return (time_t)(days * 86400 + t->tm_hour * 3600 + t->tm_min * 60 + t->tm_sec);
+}
+
+static JSValue js_time_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int y, mo, d, h, mi, s;
+    if (argc < 6 ||
+        JS_ToInt32(ctx, &y, argv[0]) || JS_ToInt32(ctx, &mo, argv[1]) ||
+        JS_ToInt32(ctx, &d, argv[2])  || JS_ToInt32(ctx, &h, argv[3]) ||
+        JS_ToInt32(ctx, &mi, argv[4]) || JS_ToInt32(ctx, &s, argv[5]))
+        return JS_ThrowTypeError(ctx, "time.set(y, mo, d, h, mi, s)");
+
+    struct tm t;
+    memset(&t, 0, sizeof(t));
+    t.tm_year = y - 1900;
+    t.tm_mon  = mo - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min  = mi;
+    t.tm_sec  = s;
+    t.tm_isdst = -1;
+
+    time_t epoch = tm_to_epoch_utc(&t);   /* input is local time... */
+    epoch -= (time_t)s_tz_minutes * 60;   /* ...convert to UTC epoch */
+
+    struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+    if (settimeofday(&tv, NULL) != 0) {
+        ESP_LOGE(TAG, "settimeofday failed");
+        return JS_FALSE;
+    }
+    ESP_LOGI(TAG, "clock set manually: %04d-%02d-%02d %02d:%02d:%02d (epoch %lld)",
+             y, mo, d, h, mi, s, (long long)epoch);
+    return JS_TRUE;
+}
+
+void js_time_set_tz_minutes(int min)
+{
+    js_time_set_tz_minutes_impl(min);
+}
+
+/* time.tz() -> current offset in MINUTES east of UTC;
+ * time.tz(minutes) -> set it (e.g. time.tz(330) = Asia/Kolkata). */
+static JSValue js_time_tz(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 1) return JS_NewInt32(ctx, s_tz_minutes);
+    int off;
+    if (JS_ToInt32(ctx, &off, argv[0]) || off < -720 || off > 840)
+        return JS_ThrowTypeError(ctx, "time.tz(minutes -720..840), e.g. 330 = UTC+5:30");
+    js_time_set_tz_minutes_impl(off);
+    return JS_TRUE;
+}
+
+/* time.sync(server?, timeoutMs?) -> {ok, epoch, error} */
+static JSValue js_time_sync(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    char server_buf[64];
+    const char *server = NTP_DEFAULT_SERVER;
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            snprintf(server_buf, sizeof(server_buf), "%s", s);
+            JS_FreeCString(ctx, s);
+            server = server_buf;
+        }
+    }
+    int timeout_ms = 3000;
+    if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+    if (timeout_ms < 200) timeout_ms = 200;
+    if (timeout_ms > 15000) timeout_ms = 15000;
+
+    JSValue result = JS_NewObject(ctx);
+
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "socket() failed"));
+        return result;
+    }
+
+    struct timeval tv = {
+        .tv_sec  = timeout_ms / 1000,
+        .tv_usec = (timeout_ms % 1000) * 1000,
+    };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    /* Resolve the server name (or accept a literal IP). */
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(NTP_PORT);
+
+    struct hostent *he = gethostbyname(server);
+    if (he && he->h_addrtype == AF_INET && he->h_addr_list[0]) {
+        memcpy(&sa.sin_addr, he->h_addr_list[0], sizeof(sa.sin_addr));
+    } else {
+        u32_t ip = inet_addr(server);
+        if (ip == INADDR_NONE) {
+            closesocket(sock);
+            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "DNS lookup failed"));
+            return result;
+        }
+        sa.sin_addr.s_addr = ip;
+    }
+
+    /* Build the client request: LI=0, VN=4, mode=3, orig-tx = now. */
+    uint8_t req[48];
+    memset(req, 0, sizeof(req));
+    req[0] = 0x23;
+    time_t now = time(NULL);
+    uint64_t now_ntp = (uint64_t)now + NTP_TO_EPOCH_BIAS;
+    for (int i = 0; i < 8; i++) {
+        req[40 + i] = (uint8_t)(now_ntp >> (56 - 8 * i));
+    }
+
+    if (sendto(sock, req, sizeof(req), 0,
+               (struct sockaddr *)&sa, sizeof(sa)) != (int)sizeof(req)) {
+        closesocket(sock);
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "sendto failed"));
+        return result;
+    }
+
+    uint8_t resp[48];
+    int n = recv(sock, resp, sizeof(resp), 0);
+    closesocket(sock);
+
+    if (n != (int)sizeof(resp)) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error",
+            JS_NewString(ctx, n < 0 ? "timeout / no response" : "short response"));
+        return result;
+    }
+    if ((resp[0] & 0x07) != 0x04) {   /* mode must be 4 (server) */
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad NTP mode"));
+        return result;
+    }
+
+    /* Transmit timestamp = bytes 40..47: the UPPER 32 bits are whole seconds
+     * since 1900; the lower 32 bits are the fraction. Using the full 64-bit
+     * value (or subtracting the bias from it) yields garbage — seconds only! */
+    uint32_t secs = ((uint32_t)resp[40] << 24) | ((uint32_t)resp[41] << 16) |
+                    ((uint32_t)resp[42] << 8) | (uint32_t)resp[43];
+    /* Sanity range 2020..2100 — compare in 64-bit (bias+2100 overflows u32!) */
+    uint64_t secs64 = secs;
+    if (secs64 < (uint64_t)NTP_TO_EPOCH_BIAS + 1577836800ULL ||   /* < 2020 */
+        secs64 > (uint64_t)NTP_TO_EPOCH_BIAS + 4102444800ULL) {   /* > 2100 */
+        ESP_LOGE(TAG, "NTP bad timestamp: %02X %02X %02X %02X (secs=%u)",
+                 resp[40], resp[41], resp[42], resp[43], (unsigned)secs);
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "invalid timestamp"));
+        return result;
+    }
+    time_t epoch = (time_t)(secs - NTP_TO_EPOCH_BIAS);
+
+    struct timeval stv = { .tv_sec = epoch, .tv_usec = 0 };
+    settimeofday(&stv, NULL);
+
+    struct tm t;
+    epoch_to_tm(epoch, &t);
+    ESP_LOGI(TAG, "NTP sync OK: %04d-%02d-%02d %02d:%02d:%02d",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+
+    JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
+    JS_SetPropertyStr(ctx, result, "epoch", JS_NewInt64(ctx, (int64_t)epoch));
+    return result;
+}
+
+void js_time_init(JSContext *ctx)
+{
+    JSValue obj = JS_NewObject(ctx);
+
+    static const JSCFunctionListEntry funcs[] = {
+        JS_CFUNC_DEF("now",   0, js_time_now),
+        JS_CFUNC_DEF("epoch", 0, js_time_epoch),
+        JS_CFUNC_DEF("set",   6, js_time_set),
+        JS_CFUNC_DEF("tz",    1, js_time_tz),
+        JS_CFUNC_DEF("sync",  2, js_time_sync),
+    };
+    JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
+
+    JS_SetPropertyStr(ctx, JS_GetGlobalObject(ctx), "time", obj);
+}

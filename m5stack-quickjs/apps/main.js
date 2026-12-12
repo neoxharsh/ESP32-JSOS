@@ -9,7 +9,13 @@
 //  - Inside an app: hold B for 1 second to return to this menu.
 //  - If an app throws, we log it and return to the menu.
 
-var apps = ["ball", "wave", "triangle"];
+var apps = ["battery", "calendar", "volume", "gui", "netclock",
+            "displaybench", "starfield", "plasma", "rain", "orbit",
+            "pendulum", "life", "balls", "fire", "fractal",
+            "neopixel", "imu", "mag", "audio", "wifiscan",
+            "httpget", "wifi", "ble", "i2c", "spi",
+            "ball", "wave", "triangle"];
+var PAGE_SIZE = 5;   // menu rows per page (screen fits 5)
 var selected = 0;
 var runningApp = null;   // name of the app being run (null = menu mode)
 var appLoop = null;      // loop function registered by the running app
@@ -101,11 +107,16 @@ function drawMenu() {
     display.clear(0x0000);
     drawBorder();
 
-    display.setText(12, 10, "M5OS - App Launcher", 0x07FF);  // (x, y, text, color)
+    var pages = Math.ceil(apps.length / PAGE_SIZE);
+    var page = Math.floor(selected / PAGE_SIZE);
+
+    display.setText(12, 10, "M5OS - App Launcher [" + (page + 1) + "/" + pages + "]", 0x07FF);
     display.drawLine(6, 28, display.width - 7, 28, 0x07FF);
 
-    for (var i = 0; i < apps.length; i++) {
-        var yy = 40 + i * 28;
+    var first = page * PAGE_SIZE;
+    var last = Math.min(first + PAGE_SIZE, apps.length);
+    for (var i = first; i < last; i++) {
+        var yy = 40 + (i - first) * 28;
         if (i === selected) {
             display.fillRect(16, yy - 4, 230, 22, 0x07E0);
             display.setText(26, yy, (i + 1) + ". " + apps[i] + ".js", 0x0000);
@@ -114,10 +125,9 @@ function drawMenu() {
         }
     }
 
-    if (lastError) display.setText(12, 140, lastError, 0xF800);
+    if (lastError) display.setText(12, 182, lastError, 0xF800);
 
-    display.setText(12, 192, "A:Run  B:Up  C:Down", 0xFFE0);
-    display.setText(12, 210, "Hold B in app = menu", 0x7BEF);
+    display.setText(12, 202, "A:Run  B:Up  C:Down", 0xFFE0);
     display.flush();
 }
 

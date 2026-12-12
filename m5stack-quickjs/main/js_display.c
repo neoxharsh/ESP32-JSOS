@@ -527,7 +527,18 @@ static JSValue js_display_draw_circle(JSContext *ctx, JSValueConst this_val, int
     return JS_UNDEFINED;
 }
 
-/* display.setText(x, y, text, color) — 5x7 font @ 2x scale */
+/* display.setText(x, y, text, color) — 5x7 font @ text-size scale */
+static int g_text_scale = 2;   /* default 2x for readability on the 2" panel */
+
+static JSValue js_display_set_text_size(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int s;
+    if (argc < 1 || JS_ToInt32(ctx, &s, argv[0]) || s < 1 || s > 8)
+        return JS_ThrowTypeError(ctx, "display.setTextSize(1..8)");
+    g_text_scale = s;
+    return JS_UNDEFINED;
+}
+
 static JSValue js_display_set_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     int x, y;
@@ -540,7 +551,7 @@ static JSValue js_display_set_text(JSContext *ctx, JSValueConst this_val, int ar
     if (!text) return JS_EXCEPTION;
     if (!g_fb) { JS_FreeCString(ctx, text); return JS_UNDEFINED; }
 
-    const int scale = 2;               /* 2x for readability on the 2" panel */
+    const int scale = g_text_scale;
     const int glyph_w = 5 * scale;
     const int glyph_h = 7 * scale;
     const int advance = 6 * scale - 1;
@@ -589,6 +600,7 @@ void js_display_init(JSContext *ctx)
         JS_CFUNC_DEF("drawLine",      5, js_display_draw_line),
         JS_CFUNC_DEF("drawCircle",    4, js_display_draw_circle),
         JS_CFUNC_DEF("setText",       4, js_display_set_text),
+        JS_CFUNC_DEF("setTextSize",   1, js_display_set_text_size),
         JS_CFUNC_DEF("flush",         0, js_display_flush),
     };
     JS_SetPropertyFunctionList(ctx, display_obj, display_funcs, countof(display_funcs));
