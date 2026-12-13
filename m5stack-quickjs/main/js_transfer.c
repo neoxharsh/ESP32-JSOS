@@ -855,8 +855,11 @@ static void serial_task(void *arg) {
 static void wifi_start(void) {
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_open_sockets = 3;
+    /* 6 sockets handles parallel boot API fetches (/api/list, /status, /ota);
+     * 15 s send timeout avoids aborting large responses on brief Wi-Fi stalls. */
+    config.max_open_sockets = 6;
     config.max_uri_handlers = 28;
+    config.send_wait_timeout = 15;
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "httpd start failed");
         return;

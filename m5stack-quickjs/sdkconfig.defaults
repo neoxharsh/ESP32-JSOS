@@ -39,6 +39,9 @@ CONFIG_SPIRAM_SPEED_40M=y
 # NOTE: do NOT also set CONFIG_SPIRAM_USE_MALLOC here — it is a mutually
 # exclusive choice and previously left this file self-contradictory.
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+# Route Wi-Fi and lwIP dynamic buffers (including PBUF_RAM for large HTTP
+# responses) to PSRAM first, preserving internal RAM for task stacks & DMA.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # Bank switching (esp_himem, >4 MiB PSRAM) is deliberately DISABLED:
 #  1. This Fire unit's PSRAM chip is detected as 4 MB (boot log:
 #     "esp_psram: Found 4MB PSRAM device"), so there is nothing beyond
@@ -67,3 +70,11 @@ CONFIG_BTDM_CTRL_BLE_MAX_CONN=1
 # controller's fixed IRAM footprint; -Os frees ~10 KB of iram0_0_seg and
 # makes the JS loop faster too.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# ---- lwIP TCP sizing ----------------------------------------------------
+# WEB_PAGE is ~17 KB in one httpd_resp_send(); buffering the full response
+# (23040 = 16x1440 MSS) keeps send() from blocking on ACKs. TCP_WND=11520
+# helps uploads/downloads, and RECVMBOX=10 matches WND/MSS + 2.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23040
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=10

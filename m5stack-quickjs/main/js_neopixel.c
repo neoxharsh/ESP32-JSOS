@@ -18,10 +18,12 @@
  *   neopixel.show()      -> true sent, false = previous frame still going
  *                           (NEVER blocks — drop the frame instead)
  *   neopixel.count() / neopixel.brightness(0..255)
+ *   neopixel.colorOrder("GRB"|"BGR"|"BRG"|...) -> current order or true
  */
 
 #include <string.h>
 #include <stddef.h>
+#include <ctype.h>
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
@@ -47,10 +49,26 @@ static const char *TAG = "js-neopixel";
 
 static rmt_channel_handle_t s_chan = NULL;
 static rmt_encoder_handle_t s_encoder = NULL;
-static uint8_t *s_buf = NULL;      /* GRB bytes, internal RAM */
+static uint8_t *s_buf = NULL;      /* wire-order bytes, internal RAM */
 static int s_num = 0;
 static int s_brightness = 255;
 static SemaphoreHandle_t s_buf_lock = NULL;   /* JS loop <-> httpd task */
+
+/* Wire color order (default "GRB" for M5Stack Fire SK6812 bar; override via neopixel.colorOrder(...)). */
+static char s_order[4] = "GRB";
+
+static int np_apply(int v);
+
+/* Map semantic (r, g, b) onto the 3 wire bytes per s_order. */
+static void np_put(uint8_t dst[3], int r, int g, int b)
+{
+    for (int j = 0; j < 3; j++) {
+        char c = s_order[j];
+        dst[j] = (c == 'R') ? (uint8_t)np_apply(r) :
+                 (c == 'G') ? (uint8_t)np_apply(g) :
+                              (uint8_t)np_apply(b);
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* LED strip encoder: bytes + explicit reset code (M5Unified design)   */
@@ -271,11 +289,12 @@ static JSValue js_np_set_pixel(JSContext *ctx, JSValueConst this_val, int argc, 
         JS_ToInt32(ctx, &g, argv[2]) || JS_ToInt32(ctx, &b, argv[3]) ||
         i < 0 || i >= s_num)
         return JS_ThrowTypeError(ctx, "neopixel.setPixel(i, r, g, b)");
-    /* WS2812/SK6812 expect GRB order. */
     if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
-    s_buf[i * 3 + 0] = (uint8_t)np_apply(g);
-    s_buf[i * 3 + 1] = (uint8_t)np_apply(r);
-    s_buf[i * 3 + 2] = (uint8_t)np_apply(b);
+    uint8_t wire[3];
+    np_put(wire, r, g, b);
+    s_buf[i * 3 + 0] = wire[0];
+    s_buf[i * 3 + 1] = wire[1];
+    s_buf[i * 3 + 2] = wire[2];
     if (s_buf_lock) xSemaphoreGive(s_buf_lock);
     return JS_UNDEFINED;
 }
@@ -286,12 +305,13 @@ static JSValue js_np_fill(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     if (!s_buf || argc < 3 || JS_ToInt32(ctx, &r, argv[0]) || JS_ToInt32(ctx, &g, argv[1]) ||
         JS_ToInt32(ctx, &b, argv[2]))
         return JS_ThrowTypeError(ctx, "neopixel.fill(r, g, b)");
-    uint8_t grb[3] = { (uint8_t)np_apply(g), (uint8_t)np_apply(r), (uint8_t)np_apply(b) };
     if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    uint8_t wire[3];
+    np_put(wire, r, g, b);
     for (int i = 0; i < s_num; i++) {
-        s_buf[i * 3 + 0] = grb[0];
-        s_buf[i * 3 + 1] = grb[1];
-        s_buf[i * 3 + 2] = grb[2];
+        s_buf[i * 3 + 0] = wire[0];
+        s_buf[i * 3 + 1] = wire[1];
+        s_buf[i * 3 + 2] = wire[2];
     }
     if (s_buf_lock) xSemaphoreGive(s_buf_lock);
     return JS_UNDEFINED;
@@ -344,6 +364,39 @@ static JSValue js_np_brightness(JSContext *ctx, JSValueConst this_val, int argc,
     return JS_UNDEFINED;
 }
 
+static JSValue js_np_color_order(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 1) {
+        char cur[4];
+        if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+        memcpy(cur, s_order, sizeof(cur));
+        if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+        return JS_NewString(ctx, cur);
+    }
+    const char *o = JS_ToCString(ctx, argv[0]);
+    if (!o) return JS_EXCEPTION;
+    bool seen[3] = {false, false, false};
+    bool ok = (strlen(o) == 3);
+    for (int i = 0; ok && i < 3; i++) {
+        char uc = (char)toupper((unsigned char)o[i]);
+        int idx = (uc == 'R') ? 0 : (uc == 'G') ? 1 : (uc == 'B') ? 2 : -1;
+        if (idx < 0 || seen[idx]) {
+            ok = false;
+            break;
+        }
+        seen[idx] = true;
+    }
+    if (ok) {
+        if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+        for (int i = 0; i < 3; i++) s_order[i] = (char)toupper((unsigned char)o[i]);
+        s_order[3] = '\0';
+        if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+        ESP_LOGI(TAG, "color order -> %s", s_order);
+    }
+    JS_FreeCString(ctx, o);
+    return ok ? JS_TRUE : JS_ThrowTypeError(ctx, "colorOrder: need a permutation of R,G,B (e.g. \"GRB\")");
+}
+
 void js_neopixel_init(JSContext *ctx)
 {
     JSValue obj = JS_NewObject(ctx);
@@ -357,6 +410,7 @@ void js_neopixel_init(JSContext *ctx)
         JS_CFUNC_DEF("show",       0, js_np_show),
         JS_CFUNC_DEF("count",      0, js_np_count),
         JS_CFUNC_DEF("brightness", 1, js_np_brightness),
+        JS_CFUNC_DEF("colorOrder", 1, js_np_color_order),
     };
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 
@@ -382,11 +436,12 @@ bool js_np_web_set(int r, int g, int b)
             return false;
         }
     }
-    uint8_t grb[3] = { (uint8_t)np_apply(g), (uint8_t)np_apply(r), (uint8_t)np_apply(b) };
+    uint8_t wire[3];
+    np_put(wire, r, g, b);
     for (int i = 0; i < s_num; i++) {
-        s_buf[i * 3 + 0] = grb[0];
-        s_buf[i * 3 + 1] = grb[1];
-        s_buf[i * 3 + 2] = grb[2];
+        s_buf[i * 3 + 0] = wire[0];
+        s_buf[i * 3 + 1] = wire[1];
+        s_buf[i * 3 + 2] = wire[2];
     }
     rmt_transmit_config_t tcfg = {
         .loop_count = 0,

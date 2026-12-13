@@ -1,11 +1,110 @@
 # SESSION HANDOFF — M5Stack QuickJS OS (M5OS)
 
-**Date:** Dec 12, 2026 (session 4 — feature batch v17)
+**Date:** Dec 12, 2026 night (session 5 — ROLLBACK to v17; compact below)
 **Purpose:** everything a fresh session needs to continue. Permanent docs:
 `PROJECT_TRANSFER_FINAL.md` (hardware map, JS API, fix log §4A–4K). This file
 = transient state + gotchas + next steps.
 
 ---
+
+## 📌 SESSION COMPACT — Dec 12 night (session 5 — rollback to committed v17)
+
+**Read this first. Below the "— HISTORY —" marker: previous sessions' docs
+(still-valid reference: §4 hardware truth, §5 gotchas G1–G21).**
+
+### Repo state
+- **main = `b9ebd6a`** ("M5OS v17: feature batch") — definitive codebase per
+  user decision. **Pushed to GitHub** (origin/main = b9ebd6a; this also
+  published c1cc082, which had been unpushed). Working tree clean except
+  THIS file (session-5 doc edits left uncommitted on purpose).
+- **`archive/v17n-v18-work`** — LOCAL branch, NOT pushed (it contains
+  storage_configs/wifi.json = Wi-Fi password). Holds all uncommitted work:
+  - **v17c→v17n device fixes**: BRG neopixel order, NTP 4× retry, WAV-recorder
+    pacing (board-reset fix), TLS cert bundle (HTTPS weather), menu-clock
+    guard, REPL fixes, lwIP TCP_SND_BUF=23040 (blank-page fix), socket bumps.
+  - **v18 SPIFFS migration** (abandoned but complete & proven working):
+    official ESP-IDF docs workflow (spiffs_create_partition_image →
+    spiffsgen.py), flat layout, storage_configs/, tools/make_burner_image.sh,
+    simplified storage init (no boot-time erases).
+  - tonight's flash-saga forensics (this doc's earlier v18 revision).
+- **main does NOT carry the v17c→v17n fixes** — user knows: HTTPS weather,
+  correct neopixel colors, wavrec-no-reset etc. are archive-only until
+  cherry-picked (user's call, any time).
+- v18 artifacts remain on disk (git-ignored): `m5stack-quickjs/dist/
+  m5os_fire_burner.bin` (merged burner image, 5.06 MB @ 0x0), build trees.
+
+### Board state
+- On-board firmware = **b9ebd6a v17** (boot log: "App version: b9ebd6a") —
+  matches main. Boots fine; WiFi connects (**192.168.0.239**, rssi ~-50);
+  NTP syncs; mDNS live. User: "lot of other things work in this build."
+- **Storage = the sick FAT+WL volume** (session-4 era): directory listing
+  works (web file browser shows files) but **file-content reads fail** —
+  main.js: `ftell=-1` → "No main.js found" → built-in demo instead of the
+  menu; settings.json unparseable → overwritten with defaults; wifi.json
+  partially read (tz lost). = WL-state corruption documented in session 4.
+  NOT a firmware bug of the committed build.
+- **PENDING (user-run command):**
+  `esptool --chip esp32 -p /dev/ttyUSB0 -b 921600 erase_region 0x310000 0x200000`
+  (IDF env per G8) → firmware self-heals ONCE (format + embedded deploy →
+  menu in ~20 s; AP mode, no wifi.json) → push wifi.json via serial PUT
+  (pattern: `/tmp/opencode/push_wificonfig.py`) → reboot → LAN.
+  User backups: `/tmp/opencode/dev_settings.json`, `dev_record.wav`,
+  `wifi_new.json`.
+
+### Session 5 in brief
+User wanted M5Burner-style flashing + the official-docs SPIFFS storage
+image. Built v18 (SPIFFS per ESP-IDF docs; merged burner image; image
+contained all apps + wifi.json + settings.json). Flashed via esptool
+(921600 + erase-all + verify — succeeded 3×). It WORKED: image mounted
+directly, device on LAN with everything pre-configured. Then within ~10
+min: progressive flash-read failures (all-0xFF reads, HTTP endpoints dying,
+"Cannot run" apps) and two ROM "flash read err, 1000" boot loops
+(Manufacturer 00) — recovered only by full power removal. User, citing that
+committed v17 never showed these issues and is "more stable", chose
+rollback: main reset to b9ebd6a + pushed; work preserved on the archive
+branch. Firmware self-heal/auto-recovery was discussed at length — user is
+skeptical of it (wipes data on transient errors; heavy boot-time erase).
+
+### Hardware truth updates (tonight — fold into §4/§5)
+- **Flash-chip latching is real and recurring**: ESP32 answers esptool
+  (sync/MAC/stub OK) while flash reads fail (Manufacturer 00). Recovery =
+  FULL power removal. **USB-unplug alone may NOT be enough on the Fire —
+  the battery (IP5306) can keep it powered; a 13 s USB-only cycle left it
+  latched, a longer full power-off recovered it.** Power button does
+  nothing while USB is connected (official).
+- **CP2104 USB bridge drops mid-operation** under load (dmesg: disconnect +
+  re-enumerate during an erase) → esptool "Packet content transfer
+  stopped"; retry after re-enumeration works.
+- **Proven flash pattern**: gate-check `flash_id` first; then
+  `write_flash --erase-all --verify --flash_mode dio --flash_freq 40m
+  --flash_size 16MB` @ **921600** (1152000 w/o erase-all died mid-write
+  once; 921600 + erase-all + verify succeeded 3×).
+- Transient all-0xFF storage reads occur right after flash sessions even
+  when writes verify clean — check chip state before blaming images.
+
+### Open items (pick up here)
+1. Finish board provisioning (erase_region → self-heal → serial-push
+   wifi.json → LAN). [pending user command]
+2. Cherry-pick decision: v17c→v17n fixes into main or not. [user]
+3. Archive branch → push to GitHub? (strip wifi.json first if concerned.)
+4. Hardware follow-up (standing): power delivery — cable/battery/source.
+   Latches + USB drops + session-4 episodes all point there; chip/board
+   replacement is the endgame if latching continues.
+5. SPIFFS/burner-image path if revisited: everything on
+   `archive/v17n-v18-work` (its SESSION_HANDOFF "v18" section has the
+   full build/flash recipes).
+
+### Key locations
+- Repo: `~/Projects/ESP32-JSOS` (main = b9ebd6a + archive branch).
+- `/tmp/opencode/`: push_wificonfig.py (serial PUT), dev_settings.json,
+  dev_record.wav, wifi_new.json, flash logs (flash_v18_spiffs.log,
+  flash_final.log, gate_*.log), flash_readback.bin, storage_readback.bin.
+- IDF: `~/esp-idf` (v5.3 + LOCAL sta_info cast fix in esp_wpa_main.c —
+  re-apply if IDF is ever reinstalled). Build env per gotcha G8.
+
+---
+
+## — HISTORY (sessions 1–4; reference sections §4/§5 remain valid) —
 
 ## ⚡ v17 FEATURE BATCH (Dec 12 evening — code complete, build/flash pending)
 
