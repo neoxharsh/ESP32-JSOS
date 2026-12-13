@@ -160,15 +160,30 @@ Every JS app registers a frame callback with `m5stack.setLoop(fn)` (runs every ~
 
 Minimal app skeleton:
 ```javascript
+import { drawHeader, drawFooter } from "ui";
 var x = 160;
 m5stack.setLoop(function () {
     display.clear(display.BLACK);
     if (buttons.isPressed(buttons.keys.KEY_A)) x -= 2;
     if (buttons.isPressed(buttons.keys.KEY_C)) x += 2;
+    drawHeader("DEMO");
     display.fillCircle(x, 120, 12, display.CYAN);
+    drawFooter("A:Left  C:Right  B(hold):Exit");
     display.flush();
 });
 ```
+
+### 5.1 ES6 Modules (`/storage/lib/` & `/sd/lib/`)
+`js_module_loader_init()` (`js_app_loader.c`) registers `JS_SetModuleLoaderFunc` so apps can share code using standard ES `import` / `export` syntax:
+- Bare specifier (`import { rotY } from "math"`) or `lib/` prefix (`"lib/math"`) resolves to `/storage/lib/math.js` (and falls back to `/sd/lib/math.js` if microSD is mounted).
+- Relative specifier (`"./helper"` / `"../shared/foo"`) resolves relative to the importing file's directory.
+- Absolute specifier (`"/storage/..."` / `"/sd/..."`) resolves directly on VFS (auto-appends `.js` if omitted).
+- Loaded modules are cached per runtime in QuickJS (`loaded_modules`); edit modules in the Web IDE's `lib (/storage/lib)` folder and reboot when iterating on shared libs.
+
+Built-in `/storage/lib/` starter modules (staged from `m5stack-quickjs/lib/` into `storage.bin`):
+- `math.js`: `clamp`, `lerp`, `mapRange`, `deg2rad`, `rad2deg`, `vec3`, `add3`, `sub3`, `dot3`, `cross3`, `norm3`, `rotX`, `rotY`, `rotZ`, `project3D`, `stats(arr)`, `easeInOutQuad`.
+- `ui.js`: `rgb565(r,g,b)`, `drawHeader(title, right?, bg?, fg?)`, `drawFooter(hint, bg?, fg?)`, `drawBar(x,y,w,h,pct,fg?,bg?,border?)`, `drawSparkline(x,y,w,h,arr,color?,minV?,maxV?)`.
+- Examples: `apps/visuals/cube3d.js`, `apps/tools/sysmon.js`, `apps/media/easing_leds.js`.
 
 ---
 
@@ -628,6 +643,7 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 - **Folder-Driven App Structure (`apps/<dir>/`, `main.c`, `apps/main.js`):** Reorganized all 35 apps into `/storage/apps/{hardware,media,tools,visuals,web}/`; `apps/main.js` builds menus directly from flash directories via `fs.list`, `main.c` `js_m5stack_run_app()` scans 1 subfolder deep for bare app names, and `main.js` exports `globalThis.m5osRunApp` / `globalThis.m5osBackToMenu` so module-scoped apps launch cleanly from the Web IDE.
 - **HTTPD Upload Stack Fix (`js_transfer.c`):** Increased `httpd` `stack_size` from `4096` to `8192`, set `recv_wait_timeout = 15`, and moved `upload_body` buffer off the stack to prevent stack-overflow panics during FatFS+WL writes.
 - **Web IDE & REPL Hardening (`web_ui.h`, `js_repl.c`, `js_transfer.c`):** Fixed `js_repl.c` result offset overwrite, `select()` WDT tight-spin, and bind retry; added `url_decode()` (`query_val`) so URL-encoded paths (`apps%2F...`) work across all endpoints, `js_repl_eval_sync()` (`POST /api/eval`), `GET /api/screen?fmt=rle` PackBits16 RLE fast screen mirror, and full-viewport **Editor** tab (collapsible folder tree + `+ File` / `+ Dir`, syntax highlighting, M5OS API auto-complete, line numbers, snippets, find, `m5osRunApp` Save & live hot-run, generous REPL console + live log tail, `320x240` screen mirror, draggable splitters, Side/Bottom shift, Swap, pane collapse & per-pane maximize persisted in `localStorage`).
+- **ES6 Module Loader & Libraries (`js_app_loader.c`, `lib/`, `web_ui.h`):** Registered `JS_SetModuleLoaderFunc()` supporting bare (`/storage/lib/` & `/sd/lib/`), `lib/`, relative `./`, and absolute VFS imports; added `/storage/lib/` to Web IDE workspace tree; added `lib/math.js`, `lib/ui.js`, and 3 example apps (`apps/visuals/cube3d.js`, `apps/tools/sysmon.js`, `apps/media/easing_leds.js`).
 
 ### Remaining Items from `SESSION_HANDOFF.md` (`archive/v17n-v18-work`)
 1. `m5stack-quickjs/main/js_audio.c` — fix WAV recorder pacing and task stack sizing (`wavrec` reset fix).

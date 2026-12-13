@@ -49,12 +49,15 @@ set(STORAGE_STAGE_DIR ${CMAKE_BINARY_DIR}/storage_root)
 add_custom_target(storage_stage ALL
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${STORAGE_STAGE_DIR}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGE_DIR}/apps
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGE_DIR}/lib
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${CMAKE_CURRENT_SOURCE_DIR}/../apps ${STORAGE_STAGE_DIR}/apps
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_CURRENT_SOURCE_DIR}/../lib ${STORAGE_STAGE_DIR}/lib
     COMMAND ${CMAKE_COMMAND} -E rename
             ${STORAGE_STAGE_DIR}/apps/main.js ${STORAGE_STAGE_DIR}/main.js
     VERBATIM
-    COMMENT "Staging FAT storage image contents (main.js + apps/)"
+    COMMENT "Staging FAT storage image contents (main.js + apps/ + lib/)"
 )
 fatfs_create_spiflash_image(storage ${STORAGE_STAGE_DIR})
 add_dependencies(fatfs_storage_bin storage_stage)

@@ -71,6 +71,7 @@ static void init_quickjs(void) {
         ESP_LOGE(TAG, "Failed to create QuickJS runtime");
         abort();
     }
+    js_module_loader_init(g_rt);
 
     /* JS memory limit: as much of the free PSRAM as we can safely use,
      * leaving headroom for the rest of the system (filesystem, Wi-Fi,

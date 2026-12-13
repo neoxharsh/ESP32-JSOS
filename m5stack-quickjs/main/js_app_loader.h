@@ -11,3 +11,6 @@ void js_app_boot(void);
 
 /* Run a JS file from LittleFS by path */
 int js_run_app(const char *path);
+
+/* Register ES module loader (/storage/lib/, relative ./, /sd/) on QuickJS runtime */
+void js_module_loader_init(JSRuntime *rt);

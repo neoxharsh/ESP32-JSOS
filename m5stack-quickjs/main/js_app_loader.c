@@ -102,6 +102,7 @@ void js_storage_init(void) {
 
     g_storage_ready = 1;
     mkdir(APPS_DIR, 0755);
+    mkdir("/storage/lib", 0755);
 
     DIR *d = opendir(STORAGE_MOUNT_POINT);
     if (d) {
@@ -170,6 +171,123 @@ int js_run_app(const char *path) {
     }
 
     return 0;
+}
+
+/* ---------------- ES6 Module Loader (/storage/lib/ & relative) ---------------- */
+
+static char *normalize_vfs_path(JSContext *ctx, const char *raw) {
+    char *copy = strdup(raw);
+    if (!copy) return NULL;
+
+    const char *segs[24];
+    int n = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0 || tok[0] == '\0') continue;
+        if (strcmp(tok, "..") == 0) {
+            if (n > 1) n--;   /* keep mount root ('storage' or 'sd') */
+            continue;
+        }
+        if (n < 24) segs[n++] = tok;
+    }
+
+    size_t total = 2;
+    for (int i = 0; i < n; i++) total += strlen(segs[i]) + 1;
+    int add_ext = (n > 0 && strchr(segs[n - 1], '.') == NULL);
+    if (add_ext) total += 3;
+
+    char *out = js_malloc(ctx, total);
+    if (!out) { free(copy); return NULL; }
+    out[0] = '\0';
+    for (int i = 0; i < n; i++) {
+        strcat(out, "/");
+        strcat(out, segs[i]);
+    }
+    if (n == 0) strcpy(out, "/storage");
+    if (add_ext) strcat(out, ".js");
+    free(copy);
+    return out;
+}
+
+static char *js_module_normalize(JSContext *ctx, const char *base_name,
+                                   const char *name, void *opaque) {
+    (void)opaque;
+    if (!name || !name[0]) return NULL;
+
+    char raw[384];
+    if (name[0] == '/') {
+        snprintf(raw, sizeof(raw), "%s", name);
+    } else if (name[0] == '.' && (name[1] == '/' || (name[1] == '.' && name[2] == '/'))) {
+        char base_dir[256] = "/storage";
+        if (base_name && base_name[0] == '/') {
+            snprintf(base_dir, sizeof(base_dir), "%s", base_name);
+            char *sl = strrchr(base_dir, '/');
+            if (sl && sl != base_dir) *sl = '\0';
+        }
+        snprintf(raw, sizeof(raw), "%s/%s", base_dir, name);
+    } else if (strncmp(name, "lib/", 4) == 0) {
+        snprintf(raw, sizeof(raw), "/storage/%s", name);
+    } else {
+        snprintf(raw, sizeof(raw), "/storage/lib/%s", name);
+    }
+    return normalize_vfs_path(ctx, raw);
+}
+
+static JSModuleDef *js_module_loader(JSContext *ctx, const char *module_name, void *opaque) {
+    (void)opaque;
+    FILE *f = fopen(module_name, "rb");
+    const char *actual_path = module_name;
+    char sd_fallback[320];
+    if (!f && strncmp(module_name, "/storage/lib/", 13) == 0) {
+        snprintf(sd_fallback, sizeof(sd_fallback), "/sd/lib/%s", module_name + 13);
+        f = fopen(sd_fallback, "rb");
+        if (f) actual_path = sd_fallback;
+    }
+    if (!f) {
+        JS_ThrowReferenceError(ctx, "could not load module '%s'", module_name);
+        return NULL;
+    }
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 0) {
+        fclose(f);
+        JS_ThrowReferenceError(ctx, "invalid size for module '%s'", actual_path);
+        return NULL;
+    }
+
+    char *code = heap_caps_malloc((size_t)size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!code) code = heap_caps_malloc((size_t)size + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!code) {
+        fclose(f);
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    size_t read_size = fread(code, 1, (size_t)size, f);
+    code[read_size] = '\0';
+    fclose(f);
+
+    JSValue func_val = JS_Eval(ctx, code, read_size, module_name,
+                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    heap_caps_free(code);
+    if (JS_IsException(func_val)) return NULL;
+
+    JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
+    JSValue meta = JS_GetImportMeta(ctx, m);
+    if (!JS_IsException(meta)) {
+        JS_DefinePropertyValueStr(ctx, meta, "url", JS_NewString(ctx, actual_path), JS_PROP_C_W_E);
+        JS_DefinePropertyValueStr(ctx, meta, "main", JS_FALSE, JS_PROP_C_W_E);
+        JS_FreeValue(ctx, meta);
+    }
+    JS_FreeValue(ctx, func_val);
+    ESP_LOGI(TAG, "Loaded module: %s (%zu B)", actual_path, read_size);
+    return m;
+}
+
+void js_module_loader_init(JSRuntime *rt) {
+    JS_SetModuleLoaderFunc(rt, js_module_normalize, js_module_loader, NULL);
+    ESP_LOGI(TAG, "ES6 module loader ready (/storage/lib/, relative, /sd/lib/)");
 }
 
 /* Boot the default app */
