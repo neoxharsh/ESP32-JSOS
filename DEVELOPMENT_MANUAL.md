@@ -1,10 +1,37 @@
-# ESP32-JSOS (M5Stack Fire QuickJS OS) — Development Manual
+# ESP32-JSOS (M5Stack Fire QuickJS OS) — Development & API Manual
 
 > **Living document rule:** Update this manual alongside any code change that adds, modifies, or removes firmware features, JS bindings, launcher/menu UI, partition layout, `sdkconfig` options, or build/flash workflows.
 
+## Table of Contents
+1. [Repository Layout & Firmware/App Separation](#1-repository-layout--firmwareapp-separation)
+2. [Target Hardware (M5Stack Fire)](#2-target-hardware-m5stack-fire)
+3. [Partition Table & Memory](#3-partition-table--memory)
+4. [Build, Flash, OTA & Provisioning](#4-build-flash-ota--provisioning)
+5. [Boot Launcher (`apps/main.js`) & App Lifecycle](#5-boot-launcher-appsmainjs--app-lifecycle)
+6. [JavaScript API Reference & Examples](#6-javascript-api-reference--examples)
+   - [`m5stack` & `console`](#61-m5stack--console)
+   - [`display`](#62-display)
+   - [`buttons`](#63-buttons)
+   - [`neopixel`](#64-neopixel)
+   - [`audio`](#65-audio)
+   - [`imu` & `mag`](#66-imu--mag)
+   - [`power`](#67-power)
+   - [`i2c` & `spi`](#68-i2c--spi)
+   - [`wifi`](#69-wifi)
+   - [`net`](#610-net)
+   - [`mqtt`](#611-mqtt)
+   - [`ble`](#612-ble)
+   - [`time`](#613-time)
+   - [`fs` & `sd`](#614-fs--sd)
+   - [`settings`](#615-settings)
+   - [`watchdog` & `temp`](#616-watchdog--temp)
+7. [HTTP Web API & TCP REPL Reference](#7-http-web-api--tcp-repl-reference)
+8. [Key `sdkconfig.defaults` Decisions](#8-key-sdkconfigdefaults-decisions)
+9. [Changelog & Pending Work](#9-changelog--pending-work)
+
 ---
 
-## 1. Repository Layout
+## 1. Repository Layout & Firmware/App Separation
 
 - `m5stack-quickjs/` — ESP-IDF v5.3 firmware project (`m5stack-quickjs`)
   - `main/` — C firmware, QuickJS engine, hardware drivers, HTTP server, mDNS, REPL
@@ -15,11 +42,11 @@
 - `SESSION_HANDOFF.md` — Session-to-session status and historical debugging notes
 
 ### Strict Firmware / App Separation
-- The firmware binary (`m5stack-quickjs.bin`) contains **no embedded JS apps**.
-- `m5stack-quickjs/main/CMakeLists.txt` runs `storage_stage` and `fatfs_create_spiflash_image(storage ...)` on every build:
+- `m5stack-quickjs.bin` contains **no embedded JS apps**.
+- `m5stack-quickjs/main/CMakeLists.txt` stages `apps/` and generates `build/storage.bin` via `fatfs_create_spiflash_image(storage ...)`:
   - `apps/main.js` -> `/storage/main.js` (boot launcher)
   - All other `apps/*.js` -> `/storage/apps/<name>.js`
-- Built output images (`build/m5stack-quickjs.bin`, `build/storage.bin`, etc.) must be copied to `m5stack-quickjs/dist/` before committing release binaries.
+- Built binaries must be copied into `m5stack-quickjs/dist/` before committing release artifacts.
 
 ---
 
@@ -29,14 +56,18 @@ Verified hardware profile on the target unit:
 - **MCU:** ESP32-D0WDQ6 (rev v1.0), 160 MHz CPU
 - **Flash:** 16 MB SPI flash (`c8:4018`, `DIO`, 40 MHz)
 - **PSRAM:** 4 MB quad PSRAM (`CONFIG_SPIRAM=y`, `CONFIG_SPIRAM_USE_CAPS_ALLOC=y`, bank switching disabled)
-- **Display:** ILI9342C / ILI9341 320x240 SPI (`GPIO27`, `GPIO33`, `GPIO32`); built-in 5x7 bitmap font (`scale=1` gives `glyph_w=5`, `glyph_h=7`, `advance=5`)
-- **Buttons:** `A = GPIO39`, `B = GPIO38`, `C = GPIO37`
+- **Display:** ILI9342C / ILI9341 320x240 SPI (`MOSI=23`, `SCLK=18`, `CS=14`, `DC=27`, `RST=33`, `BL=32`); built-in 5x7 font (`scale=1`: `glyph_w=5`, `glyph_h=7`, `advance=5`)
+- **Buttons:** `KEY_A = GPIO39`, `KEY_B = GPIO38`, `KEY_C = GPIO37` (active LOW)
 - **NeoPixel Bar:** `GPIO15`, 10 SK6812 LEDs, default wire color order **`GRB`**, RMT TX @ 10 MHz (`T0H=300ns`, `T0L=900ns`, `T1H=900ns`, `T1L=300ns`, reset `280us`), push-pull output
-- **I2C Bus:** `SDA=21`, `SCL=22` @ 100 kHz (`0x10`, `0x6C`, `0x75` IP5306 PMIC)
+- **Audio:** Speaker DAC1 on `GPIO25`, Mic ADC1_CH6 on `GPIO34`
+- **I2C Bus:** `SDA=21`, `SCL=22` @ 100 kHz (`0x10` BMM150 mag, `0x6C` SH200Q IMU, `0x75` IP5306 PMIC)
+- **microSD (SPI2 shared with LCD):** `CS=4`, `SCK=18`, `MISO=19`, `MOSI=23`
 
 ---
 
-## 3. Partition Table (`m5stack-quickjs/partitions.csv`)
+## 3. Partition Table & Memory
+
+`m5stack-quickjs/partitions.csv`:
 
 | Name | Type / SubType | Offset | Size | Purpose |
 | --- | --- | --- | --- | --- |
@@ -48,24 +79,23 @@ Verified hardware profile on the target unit:
 | `ota_0` | `app/ota_0` | `0x520000` | `2.5M` (`0x280000`) | Web OTA slot 0 |
 | `ota_1` | `app/ota_1` | `0x7A0000` | `2.5M` (`0x280000`) | Web OTA slot 1 |
 
+QuickJS runtime heap uses `JS_NewRuntime2(&js_mem_quickjs_malloc_funcs, NULL)` (PSRAM-first with internal fallback, leaving 1 MB PSRAM headroom).
+
 ---
 
-## 4. Build Workflow
+## 4. Build, Flash, OTA & Provisioning
 
+### 4.1 Build
 ```bash
 cd m5stack-quickjs
 source ~/.espressif/python_env/idf5.3_py3.13_env/bin/activate
 source ~/esp-idf/export.sh
 idf.py build
-```
-
-Sync updated images to `dist/` after building:
-```bash
 cp -f build/m5stack-quickjs.bin dist/m5stack-quickjs.bin
 cp -f build/storage.bin dist/storage.bin
 ```
 
-To inspect `dist/storage.bin` without modifying the repo directory, extract in `/tmp`:
+Inspect `dist/storage.bin` cleanly in `/tmp`:
 ```bash
 (cd /tmp && mkdir -p fatfs_chk && cd fatfs_chk && \
   ~/.espressif/python_env/idf5.3_py3.13_env/bin/python \
@@ -73,125 +103,498 @@ To inspect `dist/storage.bin` without modifying the repo directory, extract in `
   /home/neoxharsh/Projects/ESP32-JSOS/m5stack-quickjs/dist/storage.bin)
 ```
 
----
-
-## 5. Flashing, Deployment & Hardware Quirks
-
-### 5.1 USB Serial Flashing (Flash-Chip Latch Workaround)
-On this unit, running a command that triggers `--after hard_reset` immediately before `write_flash` can latch the SPI flash chip (`flash read err, 1000`). Use a single stub session at `115200` baud:
-
+### 4.2 USB Serial Flash (`115200` baud, Flash-Chip Latch Workaround)
+Avoid running `--after hard_reset` immediately before `write_flash` (can latch the SPI flash chip on this unit):
 ```bash
 cd m5stack-quickjs
 source ~/.espressif/python_env/idf5.3_py3.13_env/bin/activate
 
-# Probe ID without resetting out of the stub:
+# Probe without exiting stub:
 python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 115200 --after no_reset flash_id
 
-# Flash firmware only (0x10000):
+# Flash firmware only (to factory @ 0x10000):
 python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 115200 --before no_reset --after hard_reset \
   write_flash --verify --flash_mode dio --flash_size 16MB --flash_freq 40m \
   0x10000 dist/m5stack-quickjs.bin
 
-# Or flash all images (bootloader, partition table, firmware, storage, otadata):
+# Full flash (all partitions):
 python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 115200 --before no_reset --after hard_reset \
   write_flash --verify --flash_mode dio --flash_size 16MB --flash_freq 40m \
-  0x1000 dist/bootloader.bin \
-  0x8000 dist/partition-table.bin \
-  0x10000 dist/m5stack-quickjs.bin \
-  0x310000 dist/storage.bin \
-  0x510000 dist/ota_data_initial.bin
+  0x1000 dist/bootloader.bin 0x8000 dist/partition-table.bin \
+  0x10000 dist/m5stack-quickjs.bin 0x310000 dist/storage.bin 0x510000 dist/ota_data_initial.bin
+```
+If the board is unresponsive right after `Hard resetting via RTS pin...`, unplug USB for 20-30 s and replug.
+
+### 4.3 Wi-Fi OTA & App Upload
+- **OTA via Web UI:** Open `http://m5fire.local/`, choose `m5stack-quickjs.bin`, click **Upload & flash** (`POST /api/ota`).
+- **OTA via `curl`:**
+  ```bash
+  curl -sS --data-binary @m5stack-quickjs/dist/m5stack-quickjs.bin http://m5fire.local/api/ota
+  ```
+- **Note after first OTA:** `otadata` switches from `factory` to `ota_0`/`ota_1`. If you later flash `0x10000` over USB, also flash `0x510000 dist/ota_data_initial.bin`.
+- **Upload JS files over Wi-Fi:**
+  ```bash
+  # Boot launcher (/storage/main.js):
+  curl -sS --data-binary @m5stack-quickjs/apps/main.js "http://m5fire.local/api/upload?path=&name=main.js"
+  curl -sS -X POST "http://m5fire.local/api/reboot"
+
+  # App (/storage/apps/my_app.js):
+  curl -sS --data-binary @m5stack-quickjs/apps/progress.js "http://m5fire.local/api/upload?path=apps&name=progress.js"
+  ```
+
+### 4.4 Wi-Fi Provisioning & mDNS (`m5fire.local`)
+- SoftAP is always active (`APSTA` mode): SSID `M5Stack-QuickJS`, pass `quickjs123`, IP `192.168.4.1`, `WIFI_PS_NONE`.
+- STA credentials in `/storage/wifi.json` (`{"ssid":"...","pass":"...","tz":330}`) are mirrored to NVS `"wifi_cfg"` so they persist across `storage.bin` re-flashes (`POST /api/wifi/forget` clears both).
+- Serial `PUT`: `PUT <relpath> <len>\n` + raw bytes at `115200` baud (`dtr=False, rts=False`).
+- mDNS (`js_mdns.c`): RFC 6762 responder on `224.0.0.251:5353` (`IP_MULTICAST_IF` bound to STA IP). Linux clients require `avahi-daemon` running (`sudo systemctl enable --now avahi-daemon`).
+
+---
+
+## 5. Boot Launcher (`apps/main.js`) & App Lifecycle
+
+Every JS app registers a frame callback with `m5stack.setLoop(fn)` (runs every ~16 ms in `app_loop()`, with `js_watchdog_beat()`, `js_settings_tick()`, and `js_repl_poll()`).
+- Inside `apps/main.js`: **A** launches the selected app, **B/C** scroll pages (`PAGE_SIZE = 5`), **hold B for 1 s** inside any running app returns to the menu.
+- Header shows `YYYY-MM-DD HH:MM:SS` (`----/--/-- --:--:--` until NTP sync); footer (`y = 220`) shows `IP: <sta_ip> | m5fire.local | AP: 192.168.4.1` (green) or `WiFi: offline | AP: 192.168.4.1` (orange).
+
+Minimal app skeleton:
+```javascript
+var x = 160;
+m5stack.setLoop(function () {
+    display.clear(display.BLACK);
+    if (buttons.isPressed(buttons.keys.KEY_A)) x -= 2;
+    if (buttons.isPressed(buttons.keys.KEY_C)) x += 2;
+    display.fillCircle(x, 120, 12, display.CYAN);
+    display.flush();
+});
 ```
 
-If the board becomes unresponsive right after `Hard resetting via RTS pin...`, unplug USB for 20-30 seconds (no battery connected) and replug.
+---
 
-### 5.2 Fast Wi-Fi Deployment (Apps & OTA)
-When the device is reachable at `http://m5fire.local/` (or its STA/AP IP):
-- **Upload boot launcher (`apps/main.js` -> `/storage/main.js`):**
-  ```bash
-  curl -sS --data-binary @m5stack-quickjs/apps/main.js \
-    "http://m5fire.local/api/upload?path=&name=main.js"
-  curl -sS -X POST "http://m5fire.local/api/reboot"
-  ```
-- **Upload an app (`apps/<name>.js` -> `/storage/apps/<name>.js`):**
-  ```bash
-  curl -sS --data-binary @m5stack-quickjs/apps/progress.js \
-    "http://m5fire.local/api/upload?path=apps&name=progress.js"
-  ```
-- **Firmware OTA:** `POST /api/ota` (status via `GET /api/ota/status`). Note: once OTA switches active boot slot in `otadata`, flashing `0x10000` alone will not boot unless `otadata` points back to `factory`.
+## 6. JavaScript API Reference & Examples
 
-### 5.3 Wi-Fi Provisioning & NVS Persistence (`js_wifi.c`)
-- SoftAP is always active (`APSTA` mode): SSID `M5Stack-QuickJS`, pass `quickjs123`, IP `192.168.4.1`, `WIFI_PS_NONE`.
-- STA credentials live in `/storage/wifi.json` (`{"ssid":"...","pass":"...","tz":330}`) and are mirrored into NVS namespace `"wifi_cfg"`.
-- If `/storage/wifi.json` is missing (e.g., after flashing a clean `storage.bin`), `js_wifi_load_config()` falls back to NVS `"wifi_cfg"` automatically. Use `POST /api/wifi/forget` (`js_wifi_forget_config()`) to clear both.
-- Serial provisioning protocol (`js_transfer.c` `serial_task`): send `PUT <relpath> <len>\n` followed by `<len>` raw bytes on `/dev/ttyUSB0` at `115200` baud (remember `dtr=False, rts=False` when opening the port so you don't reset the chip).
+### 6.1 `m5stack` & `console`
+| Function | Description |
+| --- | --- |
+| `m5stack.millis()` | Milliseconds since boot (`int32`). |
+| `m5stack.setLoop(fn)` | Register the per-frame callback (~60 FPS target, 16 ms tick). |
+| `m5stack.gc()` | Trigger QuickJS garbage collection immediately. |
+| `m5stack.runApp(name)` | Load & execute `/storage/apps/<name>.js` (falls back to `/storage/<name>.js`); returns `bool`. |
+| `m5stack.memInfo()` | Returns `{ psramTotal, psramHeapTotal, psramHeapFree, psramHeapMinFree, internalTotal, internalFree }`. |
+| `console.log(...args)` | Print to serial log ring buffer (and active TCP REPL output). |
+| `console.error(...args)` | Same as `console.log`. |
 
-### 5.4 mDNS (`m5fire.local` — `js_mdns.c`)
-- Implements an RFC 6762 responder on `224.0.0.251:5353` bound to the STA IP (`IP_MULTICAST_IF`):
-  - Standard mDNS queries (`src port == 5353`): responds with `QDCOUNT=0`, `ANCOUNT=1`, full label name `m5fire.local`, `TTL=120`, multicast to `224.0.0.251:5353` (or unicast if `QU` bit `0x8000` is set).
-  - Multi-question and compressed-QNAME packets supported (1024-byte receive buffer).
-  - Legacy unicast queries (`src port != 5353`): echoes query ID + question with `TTL=10`.
-- **Linux host requirement:** `avahi-daemon` must be running for `.local` resolution:
-  ```bash
-  sudo systemctl enable --now avahi-daemon
-  ```
+Example:
+```javascript
+var info = m5stack.memInfo();
+console.log("PSRAM free:", info.psramHeapFree, "Internal free:", info.internalFree);
+m5stack.gc();
+```
 
 ---
 
-## 6. Boot Launcher & Menu (`m5stack-quickjs/apps/main.js`)
+### 6.2 `display`
+Colors are 16-bit RGB565 integers. Built-in constants on `display`:
+- `display.width` (`320`), `display.height` (`240`)
+- `display.BLACK` (`0x0000`), `display.WHITE` (`0xFFFF`), `display.RED` (`0xF800`), `display.GREEN` (`0x07E0`), `display.BLUE` (`0x001F`), `display.YELLOW` (`0xFFE0`), `display.CYAN` (`0x07FF`)
 
-- Displays 5 apps per page (`PAGE_SIZE = 5`):
-  - **Button A (`0`):** Launch selected app (`m5stack.runApp(name + ".js")`)
-  - **Button B (`1`):** Previous app (or **hold B for 1 s** inside any app to return to the menu)
-  - **Button C (`2`):** Next app
-- **Top bar (`y = 10`):**
-  - Left: `M5OS - App Launcher [<page>/<pages>]`
-  - Right: `YYYY-MM-DD HH:MM:SS` (`----/--/-- --:--:--` until NTP syncs)
-- **Bottom bar (`y = 198` & `y = 220`):**
-  - `A:Run  B:Up  C:Down` (`y = 198`)
-  - Connection info (`y = 220`):
-    - Connected: `IP: <sta_ip> | m5fire.local | AP: 192.168.4.1` (green)
-    - Offline: `WiFi: offline | AP: 192.168.4.1` (orange)
+| Function | Description |
+| --- | --- |
+| `display.clear([color])` | Fill framebuffer with RGB565 `color` (default `0x0000`). |
+| `display.fillRect(x, y, w, h, color)` | Draw filled rectangle (`display.fillRectangle` is an alias). |
+| `display.fillCircle(cx, cy, r, color)` | Draw filled circle. |
+| `display.setPixel(x, y, color)` | Set a single pixel. |
+| `display.drawLine(x0, y0, x1, y1, color)` | Bresenham line. |
+| `display.drawCircle(cx, cy, r, color)` | Circle outline. |
+| `display.setTextSize(scale)` | Set text scale `1..8` (5x7 bitmap font; default is `2`). |
+| `display.setText(x, y, text, color)` | Draw ASCII string into framebuffer (`\n` advances line). |
+| `display.flush()` | Stream PSRAM framebuffer to the LCD over SPI DMA. |
+
+Example:
+```javascript
+display.clear(display.BLACK);
+display.fillRect(10, 10, 300, 36, display.BLUE);
+display.setTextSize(2);
+display.setText(20, 20, "Hello M5OS", display.WHITE);
+display.drawCircle(160, 140, 40, display.YELLOW);
+display.flush();
+```
 
 ---
 
-## 7. Firmware Subsystems & Key JS APIs
+### 6.3 `buttons`
+Key IDs on `buttons.keys`: `KEY_A` (`0`), `KEY_B` (`1`), `KEY_C` (`2`).
 
-### 7.1 Registered QuickJS Globals (`main.c`)
-`m5stack`, `console`, `display`, `buttons`, `i2c`, `spi`, `neopixel`, `imu`, `mag`, `audio`, `power`, `time`, `wifi`, `net`, `ble`, `settings`, `temp`, `watchdog`, `fs`, `sd`, `mqtt`.
+| Function | Description |
+| --- | --- |
+| `buttons.isPressed(key)` | `true` while button `0\|1\|2` is held down. |
+| `buttons.wasPressed(key)` | `true` once on press edge. |
+| `buttons.wasReleased(key)` | `true` once on release edge. |
+| `buttons.readAll()` | Returns `[aBool, bBool, cBool]` current states. |
 
-### 7.2 Notable Module APIs
-- **`neopixel` (`js_neopixel.c`):**
-  - `setup(gpio, num, brightness?, openDrain?)`, `setPixel(i, r, g, b)`, `fill(r, g, b)`, `clear()`, `show()`, `count()`, `brightness(0..255)`
-  - `colorOrder(order?)` — defaults to `"GRB"`; validates permutations of `R,G,B`
-  - `progress(pct, r?, g?, b?, bgR?, bgG?, bgB?) -> bool` — lazy-inits the Fire bar (`GPIO15`, `10` LEDs), renders `0..100%` with sub-pixel edge smoothing, and transmits immediately (`apps/progress.js` demonstrates usage)
-- **`net` (`js_net.c`):**
-  - `get(url, opts?)`, `post(url, body, contentType?, opts?)`, `getJSON(url, opts?)`, `tcping(host, port, timeoutMs?)`
-  - HTTPS uses `esp_crt_bundle_attach` (full Mozilla CA bundle in PSRAM via `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` and `CONFIG_MBEDTLS_HARDWARE_MPI=n`).
-  - Response bodies are captured via `http_ev_cb` (`HTTP_EVENT_ON_DATA` / `HTTP_EVENT_REDIRECT`).
-- **`wifi` (`js_wifi.c`):**
-  - `startScan()`, `scanBusy()`, `scanResults()`, `connect(ssid, pass?)`, `disconnect()`, `status()` (`{ state, ssid, ip, rssi }`), `ip()`, `saveConfig(ssid, pass?, tz?)`, `loadConfig()`
-- **`time` (`js_time.c`):**
-  - `now()` -> `{ epoch, y, mo, d, h, mi, s, wd }`, `sync(server?, timeoutMs?) -> { ok, epoch, error }`
-  - `js_time_auto_sync()` copies `ntpServer` locally and retries up to 4 times with backoff (`0`, `3000`, `8000`, `20000` ms, `6000` ms timeout each) on `IP_EVENT_STA_GOT_IP`.
+Example:
+```javascript
+m5stack.setLoop(function () {
+    if (buttons.wasPressed(buttons.keys.KEY_A)) console.log("A clicked");
+    if (buttons.wasReleased(buttons.keys.KEY_C)) console.log("C released");
+    var st = buttons.readAll(); // [A, B, C]
+});
+```
 
-### 7.3 Web Server (`js_transfer.c`) & TCP REPL (`js_repl.c`)
-- **HTTP server** (`httpd_config_t`: `max_open_sockets = 6`, `max_uri_handlers = 28`, `send_wait_timeout = 15`):
-  - `GET /` (Web UI), `/api/list`, `/api/download`, `/api/wifi`, `/api/status`, `/api/settings`, `/api/logs`, `/api/sys`, `/api/ota/status`, `/api/firmware/backup`
-  - `POST /api/upload`, `/api/delete`, `/api/rename`, `/api/mkdir`, `/api/wifi`, `/api/wifi/forget`, `/api/reboot`, `/api/settings`, `/api/cmd`, `/api/ota`
-- **TCP REPL:** port `3333` (dispatched onto main loop via `js_repl_poll()`).
+---
+
+### 6.4 `neopixel`
+Default Fire bar: `GPIO15`, `10` LEDs, wire color order `"GRB"`.
+
+| Function | Description |
+| --- | --- |
+| `neopixel.setup(gpio, num, brightness?, openDrain?)` | Initialize RMT strip (`brightness` `0..255`, default `255`; `openDrain` default `0`). |
+| `neopixel.setPixel(i, r, g, b)` | Set pixel `i` RGB (`0..255`) in buffer. |
+| `neopixel.fill(r, g, b)` | Set all pixels to `(r, g, b)`. |
+| `neopixel.clear()` | Zero the buffer (call `show()` to blank LEDs). |
+| `neopixel.show()` | Transmit buffer (`true` sent, `false` if previous frame still transmitting — non-blocking). |
+| `neopixel.count()` | Configured pixel count. |
+| `neopixel.brightness(0..255)` | Update global brightness multiplier. |
+| `neopixel.colorOrder(order?)` | Get current order (e.g. `"GRB"`) or set a permutation of `R,G,B`. |
+| `neopixel.progress(pct, r?, g?, b?, bgR?, bgG?, bgB?)` | Lazy-inits Fire bar (`GPIO15`, `10` LEDs) if needed, draws `0..100%` bar with sub-pixel edge blending, and transmits immediately (`bool`). |
+
+Example:
+```javascript
+// Quick progress bar (no setup() call required):
+neopixel.progress(65, 0, 200, 120, 8, 8, 20);
+
+// Or manual pixel control:
+neopixel.setup(15, 10, 140);
+neopixel.clear();
+neopixel.setPixel(0, 255, 0, 0);   // red
+neopixel.setPixel(1, 0, 255, 0);   // green
+neopixel.setPixel(2, 0, 0, 255);   // blue
+neopixel.show();
+```
+
+---
+
+### 6.5 `audio`
+Speaker on DAC1 (`GPIO25`), Mic on ADC1_CH6 (`GPIO34`).
+
+| Function | Description |
+| --- | --- |
+| `audio.setup(rateHz)` | Configure DAC sample rate (`1000..44100`, default `22050`); returns `bool`. |
+| `audio.tone(freqHz, ms?)` | Play sine tone (`1..8000` Hz; `ms=0`/omitted plays until `stop()`); returns `bool`. |
+| `audio.stop()` | Stop active tone and/or WAV playback. |
+| `audio.playing()` | `true` if tone or WAV playback is active. |
+| `audio.volume(0..255)` | Set tone/playback amplitude. |
+| `audio.micRead()` | Single raw 12-bit ADC mic sample (`-1` if recorder active). |
+| `audio.micLevel()` | Peak-to-peak mic swing over 16 samples (`-1` if recorder active). |
+| `audio.recordStart(file?, rateHz?, maxSeconds?, shift?)` | Record 8-bit mono WAV (`file` default `/storage/record.wav`, `rateHz` `8000..22050` def `11025`, `maxSeconds` `1..120` def `30`, `shift` `0..8` def `4`). |
+| `audio.recordStop()` | Request recorder task to finalize WAV header and stop. |
+| `audio.recording()` | `true` while recording task is active. |
+| `audio.recordLevel()` | Peak deviation `0..100` while recording (`-1` when idle). |
+| `audio.recordInfo()` | Returns `{ recording, file, samples, seconds, rate }`. |
+| `audio.playWav(file)` | Stream 8-bit PCM WAV from `/storage/<file>` (or absolute path) to DAC; returns `bool`. |
+
+Example:
+```javascript
+audio.volume(120);
+audio.tone(880, 200);
+// Record 5 s at 11025 Hz:
+audio.recordStart("clip.wav", 11025, 5, 4);
+// Later: audio.recordStop(); audio.playWav("clip.wav");
+```
+
+---
+
+### 6.6 `imu` & `mag`
+| Module & Function | Description |
+| --- | --- |
+| `imu.setup(addr?)` | Init 6-axis IMU (auto-detects SH200Q `@0x6C`, MPU6886/MPU6050 `@0x68`/`0x69`); returns `bool`. |
+| `imu.read()` | Returns `{ ax, ay, az, gx, gy, gz, temp }` (accel in `g` ±8g, gyro in `deg/s` ±2000, temp in °C). |
+| `imu.whoami()` | Raw WHOAMI register byte (`-1` if uninitialized). |
+| `mag.setup(addr?)` | Init BMM150 3-axis magnetometer (default `0x10`); returns `bool`. |
+| `mag.read()` | Returns `{ x, y, z }` raw signed counts. |
+| `mag.whoami()` | BMM150 chip ID (`0x32` when ok, `-1` if not setup). |
+| `mag.status()` | Returns `{ addr, chipId, powerBit?, opMode?, drdy?, repXY?, repZ? }`. |
+
+Example:
+```javascript
+if (imu.setup()) {
+    var m = imu.read();
+    console.log("accel:", m.ax.toFixed(2), m.ay.toFixed(2), m.az.toFixed(2));
+}
+if (mag.setup()) {
+    var b = mag.read();
+    console.log("mag:", b.x, b.y, b.z);
+}
+```
+
+---
+
+### 6.7 `power`
+Reads IP5306 PMIC over I2C (`0x75`).
+
+| Function | Description |
+| --- | --- |
+| `power.status()` | Returns `{ ok, level, charging, full, raw0, raw1, raw2, rawLevel }`. |
+| `power.level()` | Coarse battery percentage `100\|75\|50\|25\|0` (`-1` on I2C failure). |
+| `power.isCharging()` | `bool` — USB charging active. |
+| `power.isFull()` | `bool` — battery charge complete. |
+
+Example:
+```javascript
+var p = power.status();
+if (p.ok) console.log("Battery:", p.level + "% charging=" + p.charging);
+```
+
+---
+
+### 6.8 `i2c` & `spi`
+| Module & Function | Description |
+| --- | --- |
+| `i2c.setup(sda, scl, freqHz?)` | Reconfigure shared I2C bus (default `SDA=21, SCL=22, 100000 Hz`). |
+| `i2c.scan()` | Returns array of 7-bit acknowledged addresses (`0x03..0x77`). |
+| `i2c.read8(addr, reg)` | Read unsigned 8-bit register (throws on NACK). |
+| `i2c.write8(addr, reg, val)` | Write 8-bit register; returns `true`. |
+| `i2c.read16(addr, reg)` | Read big-endian signed 16-bit register. |
+| `i2c.write16(addr, reg, val)` | Write big-endian 16-bit register; returns `true`. |
+| `i2c.readBytes(addr, reg, len)` | Burst read (`len <= 512`) -> `[b0, b1, ...]`. |
+| `i2c.writeBytes(addr, reg, [bytes])` | Burst write byte array; returns `true`. |
+| `spi.setup({mosi, miso?, sclk, cs, hz?, mode?, host?})` | Configure generic SPI master (`hz` def `1000000`, `mode` def `0`, `host` def `3` = `SPI3_HOST`). |
+| `spi.transfer(txArray, rxLen?)` | Full-duplex transfer (`<= 4096` bytes); returns `[rxBytes...]`. |
+| `spi.write(txArray)` | Write-only SPI transfer; returns `true`. |
+| `spi.close()` | Free SPI device and bus. |
+
+Example:
+```javascript
+console.log("I2C devices:", i2c.scan().map(function (a) { return "0x" + a.toString(16); }));
+
+spi.setup({ mosi: 23, miso: 19, sclk: 18, cs: 5, hz: 1000000 });
+var rx = spi.transfer([0x9F, 0x00, 0x00, 0x00], 4);
+spi.close();
+```
+
+---
+
+### 6.9 `wifi`
+| Function | Description |
+| --- | --- |
+| `wifi.startScan()` | Trigger async AP scan; returns `true`. |
+| `wifi.scanBusy()` | `true` while scan is running. |
+| `wifi.scanResults()` | Returns `[{ ssid, rssi, auth }]` (up to 20 APs) or `null` if scanning/empty. |
+| `wifi.connect(ssid, pass?)` | Connect STA asynchronously (`pass` optional for open networks); returns `bool`. |
+| `wifi.disconnect()` | Disconnect STA; returns `true`. |
+| `wifi.status()` | Returns `{ state, ssid, ip, rssi }` (`state`: `"idle"\|"connecting"\|"connected"\|"failed"`). |
+| `wifi.ip()` | Current STA IPv4 string (or `""` if offline). |
+| `wifi.saveConfig(ssid, pass?, tz?)` | Save STA credentials to `/storage/wifi.json` and NVS `"wifi_cfg"`; returns `bool`. |
+| `wifi.loadConfig()` | Returns `{ ssid, tz, hasPass }` or `null`. |
+
+Example:
+```javascript
+var st = wifi.status();
+if (st.state === "connected") console.log("Connected:", st.ssid, st.ip, st.rssi);
+```
+
+---
+
+### 6.10 `net`
+Supports both HTTP and HTTPS (mbedTLS + Mozilla CA bundle in PSRAM).
+
+| Function | Description |
+| --- | --- |
+| `net.get(url, timeoutMs?)` | HTTP/HTTPS GET -> `{ ok, status, body, bytes, ms, error }`. |
+| `net.post(url, body, contentType?, timeoutMs?)` | HTTP/HTTPS POST -> `{ ok, status, body, bytes, ms, error }` (`contentType` def `"application/json"`). |
+| `net.getJSON(url, timeoutMs?)` | GET + `JSON.parse(body)` -> `{ ok, data, status, ms, error }`. |
+| `net.tcping(host, port?, timeoutMs?)` | TCP connect probe (`port` def `80`, `timeoutMs` def `3000`) -> `{ ok, ms, error }`. |
+
+Example:
+```javascript
+var res = net.getJSON("https://api.open-meteo.com/v1/forecast?latitude=22.3072&longitude=73.1812&current_weather=true", 8000);
+if (res.ok && res.data) {
+    console.log("Temp:", res.data.current_weather.temperature);
+}
+```
+
+---
+
+### 6.11 `mqtt`
+| Function | Description |
+| --- | --- |
+| `mqtt.setup(broker, port?, clientId?, user?, pass?)` | Connect MQTT client (`port` def `1883`; accepts host or `mqtt://`/`mqtts://` URI); returns `bool`. |
+| `mqtt.status()` | Returns `{ connected, broker, port, dropped }`. |
+| `mqtt.subscribe(topic, qos?)` | Subscribe (`qos` def `0`); returns msg id (`>= 0`) or `-1`/`false`. |
+| `mqtt.unsubscribe(topic)` | Unsubscribe; returns msg id. |
+| `mqtt.publish(topic, payload, retain?)` | Publish message; returns msg id or `-1`. |
+| `mqtt.poll()` | Pop next queued message `{ topic, payload }` or `null` (queue depth `8`). |
+| `mqtt.stop()` | Stop and destroy MQTT client; returns `true`. |
+
+Example:
+```javascript
+mqtt.setup("test.mosquitto.org", 1883, "m5fire-demo");
+mqtt.subscribe("m5fire/cmd");
+m5stack.setLoop(function () {
+    var msg = mqtt.poll();
+    if (msg) console.log(msg.topic, "->", msg.payload);
+});
+```
+
+---
+
+### 6.12 `ble`
+NimBLE central stack (lazy-initialized on first `ble.init()` / `ble.startScan()` / `ble.connect()`).
+
+| Function | Description |
+| --- | --- |
+| `ble.init()` | Bring up NimBLE stack; returns `bool`. |
+| `ble.ready()` | `true` once NimBLE host synced. |
+| `ble.startScan(ms?)` | Start GAP discovery (`ms` default `5000`, `0` = continuous); returns `bool`. |
+| `ble.scanBusy()` | `true` while scanning. |
+| `ble.stopScan()` | Cancel active scan; returns `true`. |
+| `ble.scanResults()` | Returns `[{ address, rssi, name }]` (up to 32) or `null`. |
+| `ble.connect("AA:BB:CC:DD:EE:FF")` | Connect to BLE address; returns `bool`. |
+| `ble.disconnect()` | Terminate active BLE connection; returns `true`. |
+| `ble.status()` | Returns `{ state, address }` (`state`: `"off"\|"ready"\|"scanning"\|"connected"`). |
+
+Example:
+```javascript
+ble.startScan(4000);
+m5stack.setLoop(function () {
+    if (!ble.scanBusy()) {
+        var devs = ble.scanResults() || [];
+        console.log("BLE found:", devs.length);
+    }
+});
+```
+
+---
+
+### 6.13 `time`
+`js_time_auto_sync()` runs on `IP_EVENT_STA_GOT_IP`, copies `ntpServer`, and retries up to 4 times with backoff (`0`, `3000`, `8000`, `20000` ms, `6000` ms timeout each).
+
+| Function | Description |
+| --- | --- |
+| `time.now()` | Returns `{ epoch, y, mo, d, h, mi, s, wd }` (local time; `wd` `0 = Sun`). |
+| `time.epoch()` | UTC Unix timestamp in seconds (`int64`). |
+| `time.set(y, mo, d, h, mi, s)` | Set local system clock manually; returns `true`. |
+| `time.tz(minutes?)` | Get or set UTC offset in minutes (`-720..840`, e.g. `330` for UTC+5:30). |
+| `time.sync(server?, timeoutMs?)` | Blocking SNTP sync (`server` def `"pool.ntp.org"`, `timeoutMs` def `3000`) -> `{ ok, epoch, error }`. |
+
+Example:
+```javascript
+time.tz(330); // UTC+5:30
+var t = time.now();
+console.log(t.y + "-" + t.mo + "-" + t.d, t.h + ":" + t.mi + ":" + t.s);
+```
+
+---
+
+### 6.14 `fs` & `sd`
+`fs` targets internal `/storage` (relative paths expand to `/storage/<path>`). `sd` targets `/sd` (requires `sd.mount()`).
+
+| `fs` Function | `sd` Function | Description |
+| --- | --- | --- |
+| — | `sd.mount()` | Mount microSD card at `/sd`; returns `bool`. |
+| — | `sd.unmount()` | Unmount `/sd`; returns `bool`. |
+| — | `sd.mounted()` | `true` if `/sd` is mounted. |
+| — | `sd.info()` | Returns `{ totalMB, freeMB }` or `null`. |
+| `fs.readText(path)` | `sd.readText(path)` | Read text file (max 256 KB on `fs`) -> string or `null`. |
+| `fs.writeText(path, str)` | `sd.writeText(path, str)` | Write/overwrite text file -> `bool`. |
+| `fs.appendText(path, str)` | — | Append string to file -> `bool`. |
+| `fs.exists(path)` | `sd.exists(path)` | Check file/dir existence -> `bool`. |
+| `fs.remove(path)` | `sd.remove(path)` | Delete file or empty dir -> `bool`. |
+| `fs.size(path)` | — | File size in bytes (`-1` if missing). |
+| `fs.list(dir?)` | `sd.list(dir?)` | List directory -> `[{ name, dir, size }]` or `null`. |
+| `fs.mkdir(path)` | `sd.mkdir(path)` | Create directory -> `bool`. |
+
+Example:
+```javascript
+fs.writeText("notes.txt", "hello flash\n");
+console.log(fs.readText("notes.txt"));
+
+if (sd.mount()) {
+    console.log("SD info:", JSON.stringify(sd.info()));
+    console.log("SD root:", JSON.stringify(sd.list()));
+}
+```
+
+---
+
+### 6.15 `settings`
+Flat JSON store persisted at `/storage/settings.json` (debounced 2 s after `set()`, or immediate via `save()`).
+Default keys: `bootApp` (`""`), `autoNtp` (`true`), `ntpServer` (`"pool.ntp.org"`), `volume` (`120`), `ledBrightness` (`140`), `weatherName` (`"Vadodara"`), `weatherLat` (`22.3072`), `weatherLon` (`73.1812`).
+
+| Function | Description |
+| --- | --- |
+| `settings.get(key)` | Read value by key (`null` if missing). |
+| `settings.set(key, val)` | Set number, boolean, or string (schedules debounced save); returns `bool`. |
+| `settings.all()` | Return full settings JS object. |
+| `settings.save()` | Flush `/storage/settings.json` immediately; returns `true`. |
+
+Example:
+```javascript
+var city = settings.get("weatherName");
+settings.set("volume", 150);
+settings.save();
+```
+
+---
+
+### 6.16 `watchdog` & `temp`
+| Module & Function | Description |
+| --- | --- |
+| `watchdog.beat()` | Reset the 45 s freeze watchdog timer manually during long JS work. |
+| `watchdog.status()` | Returns `{ beats, silentMs, timeoutMs }`. |
+| `temp.read()` | Throws `"temp: no temperature sensor on this ESP32 variant (D0WDQ6)"` (classic ESP32 lacks an internal temp sensor). |
+
+Example:
+```javascript
+var wd = watchdog.status();
+console.log("beats:", wd.beats, "timeout:", wd.timeoutMs);
+```
+
+---
+
+## 7. HTTP Web API & TCP REPL Reference
+
+### 7.1 HTTP Endpoints (`js_transfer.c`)
+Available on `http://m5fire.local/`, STA IP, and `http://192.168.4.1/` (`max_open_sockets = 6`, `send_wait_timeout = 15`):
+
+| Method & Route | Description |
+| --- | --- |
+| `GET /` | Built-in Web File Manager / Console / OTA UI (`web_ui.h`) |
+| `GET /api/list?path=<rel>` | List `/storage/<rel>` (`entries: [{ name, size, dir }]`) |
+| `GET /api/download?path=<rel>` | Download file from `/storage` |
+| `POST /api/upload?path=<dir>&name=<rel>` | Write raw request body to `/storage/<dir>/<rel>` (auto-creates dirs) |
+| `POST /api/delete?path=<rel>` | Delete file or empty directory |
+| `POST /api/rename` | Rename/move file under `/storage` |
+| `POST /api/mkdir?path=<rel>` | Create directory under `/storage` |
+| `GET /api/wifi` / `POST /api/wifi` | Read or save/connect STA credentials |
+| `POST /api/wifi/forget` | Erase `/storage/wifi.json` and NVS `"wifi_cfg"` |
+| `GET /api/status` | `{ sta, ip, rssi, ssid, tz, saved }` |
+| `GET /api/sys` | `{ temp, heapFree, heapMin, psramFree, uptimeMs, partition, resetReason }` |
+| `GET /api/logs` | Tail 64-line PSRAM log ring buffer (`?since=<n>`) |
+| `GET /api/settings` / `POST /api/settings` | Read or update `/storage/settings.json` |
+| `POST /api/cmd` | Hardware control from web UI (LED bar test, etc.) |
+| `POST /api/reboot` | Schedule `esp_restart()` |
+| `GET /api/ota/status` | `{ ok, current, next }` |
+| `POST /api/ota` | Stream `.bin` into next OTA slot and reboot |
+| `GET /api/firmware/backup` | Download currently running app partition `.bin` |
+
+### 7.2 TCP REPL (`js_repl.c`)
+- Port **`3333`**, line-delimited (`\n` / `\r\n`), evaluated on main loop via `js_repl_poll()`. Returns `console.log` output + expression value (or `ERR: ...`); `exit`/`quit` closes session.
+```bash
+printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
+```
 
 ---
 
 ## 8. Key `sdkconfig.defaults` Decisions
 
-- `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` + `CONFIG_SPIRAM_USE_CAPS_ALLOC=y`: keeps Wi-Fi/lwIP buffers in PSRAM so internal SRAM stays ~69 KB free (preventing `httpd_sock_err: 11`, NTP task OOM, and REPL socket failures).
+- `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` + `CONFIG_SPIRAM_USE_CAPS_ALLOC=y`: routes Wi-Fi/lwIP dynamic buffers into PSRAM so internal SRAM stays ~67-69 KB free (preventing `httpd_sock_err: 11`, NTP task OOM, and REPL socket failures).
 - `CONFIG_LWIP_MAX_SOCKETS=16`, `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23040`, `CONFIG_LWIP_TCP_WND_DEFAULT=11520`, `CONFIG_LWIP_TCP_RECVMBOX_SIZE=10`.
-- `CONFIG_ESP_WIFI_IRAM_OPT=n`, `CONFIG_ESP_WIFI_RX_IRAM_OPT=n`, `CONFIG_COMPILER_OPTIMIZATION_SIZE=y` (`-Os`): prevents `iram0_0_seg` overflow with NimBLE + display + QuickJS.
+- `CONFIG_ESP_WIFI_IRAM_OPT=n`, `CONFIG_ESP_WIFI_RX_IRAM_OPT=n`, `CONFIG_COMPILER_OPTIMIZATION_SIZE=y` (`-Os`): avoids `iram0_0_seg` overflow with NimBLE + display + QuickJS.
 - `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y`, `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y`, `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384`, `CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096`, `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`, `CONFIG_MBEDTLS_HARDWARE_MPI=n`.
 
 ---
 
-## 9. Changelog & Pending Ported Fixes
+## 9. Changelog & Pending Work
 
 ### Completed on `main`
 - **NeoPixel GRB + `progress()` API:** Fixed default wire color order to `GRB`, added `neopixel.colorOrder()`, `neopixel.progress()`, and `apps/progress.js`.
@@ -200,7 +603,7 @@ When the device is reachable at `http://m5fire.local/` (or its STA/AP IP):
 - **HTTPS / TLS Body Capture:** Enabled full Mozilla CA bundle in PSRAM + software MPI and captured HTTP response bodies in `http_ev_cb` (verified with `weather.js`).
 - **mDNS (`m5fire.local`):** Updated `js_mdns.c` to emit RFC 6762 compliant responses (`QDCOUNT=0`, multicast to `224.0.0.251:5353` on `IP_MULTICAST_IF`, multi-question + compression support).
 - **Launcher UI (`apps/main.js`):** Added `YYYY-MM-DD HH:MM:SS` date/time in top header and bottom IP/AP footer (`IP: <sta_ip> | m5fire.local | AP: 192.168.4.1`).
-- **Auto-NTP Reliability (`js_time.c`):** Added local `ntpServer` copy and 4-attempt backoff retry (`0/3/8/20` s, `6` s timeout) on boot/GOT_IP.
+- **Auto-NTP Reliability (`js_time.c`):** Added local `ntpServer` copy and 4-attempt backoff retry (`0/3/8/20` s, `6` s timeout) on boot/`GOT_IP`.
 
 ### Remaining Items from `SESSION_HANDOFF.md` (`archive/v17n-v18-work`)
 1. `m5stack-quickjs/main/js_repl.c` — fix result offset overwrite, `select()` WDT panic after ~5 s connection, bind retry/logging.
