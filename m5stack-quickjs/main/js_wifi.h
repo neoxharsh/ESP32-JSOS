@@ -36,6 +36,7 @@ void js_wifi_boot_connect(void);
 bool js_wifi_connect_now(const char *ssid, const char *pass);
 bool js_wifi_load_config(char *ssid, size_t sn, char *pass, size_t pn, int *tz);
 bool js_wifi_save_config(const char *ssid, const char *pass, int tz);
+bool js_wifi_forget_config(void);
 void js_wifi_sta_info(const char **state, char *ip, size_t ipsz, int *rssi);
 
 /* Current STA IPv4 string ("" when disconnected). Used by js_mdns and the

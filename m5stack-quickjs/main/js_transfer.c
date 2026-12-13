@@ -425,9 +425,9 @@ static esp_err_t api_wifi_post(httpd_req_t *req)
 static esp_err_t api_wifi_forget(httpd_req_t *req)
 {
     xSemaphoreTake(g_file_lock, portMAX_DELAY);
-    int rc = unlink("/storage/wifi.json");
+    bool ok = js_wifi_forget_config();
     xSemaphoreGive(g_file_lock);
-    send_json(req, rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}");
+    send_json(req, ok ? "{\"ok\":true}" : "{\"ok\":false}");
     return ESP_OK;
 }
 

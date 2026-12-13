@@ -21,10 +21,13 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <unistd.h>
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -42,6 +45,7 @@ static const char *TAG = "js-wifi";
 
 #define WIFI_MAX_AP   20
 #define WIFI_CFG_PATH "/storage/wifi.json"
+#define WIFI_NVS_NS   "wifi_cfg"
 
 typedef enum {
     STA_IDLE = 0,
@@ -161,15 +165,60 @@ void js_wifi_transfer_start(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* wifi.json config (boot auto-connect + JS API + web UI)              */
+/* wifi.json + NVS config (survives storage.bin re-flashes)            */
 /* ------------------------------------------------------------------ */
 
-bool js_wifi_load_config(char *ssid, size_t sn, char *pass, size_t pn, int *tz)
+static bool wifi_nvs_save(const char *ssid, const char *pass, int tz)
 {
-    if (ssid && sn) ssid[0] = 0;
-    if (pass && pn) pass[0] = 0;
-    if (tz) *tz = 0;
+    nvs_handle_t h;
+    if (nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_str(h, "ssid", ssid);
+    if (err == ESP_OK) {
+        if (pass && *pass) err = nvs_set_str(h, "pass", pass);
+        else               nvs_erase_key(h, "pass");
+    }
+    if (err == ESP_OK) err = nvs_set_i32(h, "tz", (int32_t)tz);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
 
+static bool wifi_nvs_load(char *ssid, size_t sn, char *pass, size_t pn, int *tz)
+{
+    if (!ssid || !sn) return false;
+    nvs_handle_t h;
+    if (nvs_open(WIFI_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = sn;
+    esp_err_t err = nvs_get_str(h, "ssid", ssid, &len);
+    if (err != ESP_OK || !ssid[0]) {
+        ssid[0] = 0;
+        nvs_close(h);
+        return false;
+    }
+    if (pass && pn) {
+        size_t plen = pn;
+        if (nvs_get_str(h, "pass", pass, &plen) != ESP_OK) pass[0] = 0;
+    }
+    if (tz) {
+        int32_t v = 0;
+        if (nvs_get_i32(h, "tz", &v) == ESP_OK) *tz = (int)v;
+    }
+    nvs_close(h);
+    return true;
+}
+
+static bool wifi_nvs_erase(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    nvs_erase_all(h);
+    esp_err_t err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+static bool wifi_file_load(char *ssid, size_t sn, char *pass, size_t pn, int *tz)
+{
     FILE *f = fopen(WIFI_CFG_PATH, "rb");
     if (!f) return false;
     static char buf[512];
@@ -192,27 +241,47 @@ bool js_wifi_load_config(char *ssid, size_t sn, char *pass, size_t pn, int *tz)
     return (ssid && ssid[0] != 0);
 }
 
+bool js_wifi_load_config(char *ssid, size_t sn, char *pass, size_t pn, int *tz)
+{
+    if (ssid && sn) ssid[0] = 0;
+    if (pass && pn) pass[0] = 0;
+    if (tz) *tz = 0;
+
+    if (wifi_file_load(ssid, sn, pass, pn, tz)) return true;
+    return wifi_nvs_load(ssid, sn, pass, pn, tz);
+}
+
 bool js_wifi_save_config(const char *ssid, const char *pass, int tz)
 {
     if (!ssid || !*ssid) return false;
     xSemaphoreTake(s_cfg_lock, portMAX_DELAY);
+    bool nvs_ok = wifi_nvs_save(ssid, pass, tz);
+    bool file_ok = false;
     cJSON *j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "ssid", ssid);
     if (pass && *pass) cJSON_AddStringToObject(j, "pass", pass);
     cJSON_AddNumberToObject(j, "tz", tz);
     char *s = cJSON_PrintUnformatted(j);
-    bool ok = false;
     if (s) {
         FILE *f = fopen(WIFI_CFG_PATH, "wb");
         if (f) {
-            ok = (fwrite(s, 1, strlen(s), f) == strlen(s));
+            file_ok = (fwrite(s, 1, strlen(s), f) == strlen(s));
             fclose(f);
         }
         cJSON_free(s);
     }
     cJSON_Delete(j);
     xSemaphoreGive(s_cfg_lock);
-    return ok;
+    return file_ok || nvs_ok;
+}
+
+bool js_wifi_forget_config(void)
+{
+    xSemaphoreTake(s_cfg_lock, portMAX_DELAY);
+    int urc = unlink(WIFI_CFG_PATH);
+    bool nvs_ok = wifi_nvs_erase();
+    xSemaphoreGive(s_cfg_lock);
+    return (urc == 0) || nvs_ok;
 }
 
 /* ------------------------------------------------------------------ */
@@ -249,10 +318,16 @@ static void wifi_boot_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(800));
     char ssid[33] = {0}, pass[65] = {0};
     int tz = 0;
-    if (!js_wifi_load_config(ssid, sizeof(ssid), pass, sizeof(pass), &tz)) {
-        ESP_LOGI(TAG, "no %s — skipping boot connect", WIFI_CFG_PATH);
+    bool from_file = wifi_file_load(ssid, sizeof(ssid), pass, sizeof(pass), &tz);
+    if (!from_file && !wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass), &tz)) {
+        ESP_LOGI(TAG, "no %s or NVS config — skipping boot connect", WIFI_CFG_PATH);
         vTaskDelete(NULL);
         return;
+    }
+    if (from_file) {
+        /* Mirror serial-PUT or user-edited wifi.json into NVS so it survives
+         * future storage.bin flashes. */
+        wifi_nvs_save(ssid, pass, tz);
     }
     if (tz) js_time_set_tz_minutes(tz);
     ESP_LOGI(TAG, "boot connect: '%s' (tz %+d)", ssid, tz);

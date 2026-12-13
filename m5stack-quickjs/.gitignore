@@ -4,6 +4,7 @@ managed_components
 sdkconfig
 sdkconfig.old
 *.bin
+!dist/*.bin
 *.elf
 *.map
 .clang-format
