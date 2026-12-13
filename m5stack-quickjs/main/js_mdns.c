@@ -1,10 +1,12 @@
 /*
  * M5Stack QuickJS OS — minimal mDNS responder (see js_mdns.h)
  *
- * Wire format handled (RFC 1035, query side + minimal response side):
- *   query:  header(12) + QNAME(labels) + QTYPE(2) + QCLASS(2)
- *   answer: question copied back + NAME=0xC00C (compression ptr to the
- *           question name at offset 12) TYPE=A CLASS=0x8001 TTL=120 RDATA=IP
+ * Implements RFC 6762 mDNS responses for <MDNS_HOSTNAME>.local:
+ *   - Standard mDNS queries (src port 5353): QDCOUNT=0, ANCOUNT=1, full RR
+ *     name (<len>label...), TTL=120, sent to 224.0.0.251:5353 (or unicast to
+ *     sender if the QU bit 0x8000 is set in QCLASS).
+ *   - Legacy unicast queries (src port != 5353): echoes the question with
+ *     query ID, TTL=10, sent unicast to sender.
  */
 
 #include <stdio.h>
@@ -22,89 +24,126 @@ static const char *TAG = "js-mdns";
 
 #define MDNS_PORT       5353
 #define MDNS_TTL        120
+#define MDNS_LEGACY_TTL 10
 #define MDNS_HOSTNAME   "m5fire"          /* -> m5fire.local */
 #define MDNS_QNAME      MDNS_HOSTNAME ".local"
+#define MDNS_MCAST_ADDR "224.0.0.251"
 
-static char s_ip[16] = {0};               /* current STA IPv4 ("." strings) */
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static char s_ip[16] = {0};               /* current STA IPv4 */
+static uint32_t s_gen = 0;                /* incremented on every ip update */
 static TaskHandle_t s_task = NULL;
 
-/* Parse the QNAME of a query starting at `p` (after the 12-byte header).
- * Returns bytes consumed, or -1 on malformed input. Matches case-
- * insensitively against MDNS_QNAME (with optional trailing dot). */
-static int parse_qname(const uint8_t *p, int left, char *out, int outsz)
+/* Decode a DNS QNAME starting at `offset` (handling RFC 1035 label
+ * compression). Writes dot-separated name into `out` and sets `*next_off`
+ * to the first byte after the QNAME in the packet. */
+static int parse_qname(const uint8_t *pkt, int pktlen, int offset,
+                       char *out, int outsz, int *next_off)
 {
-    int o = 0, i = 0;
-    while (i < left) {
-        uint8_t len = p[i];
-        if (len == 0) { i++; break; }
-        if (len & 0xC0) return -1;            /* compression in queries: skip */
-        if (i + 1 + len > left) return -1;
-        if (o + len >= outsz) return -1;
-        memcpy(out + o, p + i + 1, len);
+    int pos = offset;
+    int o = 0;
+    int jumped = 0;
+    int jumps = 0;
+    int end_off = -1;
+
+    while (pos < pktlen) {
+        uint8_t len = pkt[pos];
+        if (len == 0) {
+            if (!jumped) end_off = pos + 1;
+            break;
+        }
+        if ((len & 0xC0) == 0xC0) {
+            if (pos + 1 >= pktlen) return -1;
+            if (!jumped) end_off = pos + 2;
+            int ptr = ((len & 0x3F) << 8) | pkt[pos + 1];
+            if (ptr >= pktlen || ++jumps > 8) return -1;
+            pos = ptr;
+            jumped = 1;
+            continue;
+        }
+        if (len & 0xC0) return -1;
+        if (pos + 1 + len > pktlen) return -1;
+        if (o + len + 1 >= outsz) return -1;
+        if (o > 0) out[o++] = '.';
+        memcpy(out + o, pkt + pos + 1, len);
         o += len;
-        out[o++] = '.';
-        i += 1 + len;
+        pos += 1 + len;
     }
-    if (o > 0 && out[o - 1] == '.') out[o - 1] = 0;  /* trim trailing dot */
-    else out[o] = 0;
-    return i;
+    if (end_off < 0) return -1;
+    out[o] = 0;
+    if (next_off) *next_off = end_off;
+    return 0;
 }
 
 static bool name_matches(const char *qname)
 {
-    /* accept "m5fire.local" and "m5fire" (root stripped) */
-    if (!strcasecmp(qname, MDNS_QNAME)) return true;
-    if (!strcasecmp(qname, MDNS_HOSTNAME)) return true;
-    return false;
+    return !strcasecmp(qname, MDNS_QNAME) || !strcasecmp(qname, MDNS_HOSTNAME);
 }
 
-/* Build + send a response for a query. `to` = destination (querier or multicast). */
-static void send_answer(int sock, const uint8_t *q, int qlen,
-                        const struct sockaddr_in *to)
+static int write_qname(uint8_t *dst, const char *name)
 {
-    uint8_t resp[128];
-    if (qlen > (int)sizeof(resp) - 32) return;
+    int off = 0;
+    const char *start = name;
+    for (;;) {
+        const char *dot = strchr(start, '.');
+        int len = dot ? (int)(dot - start) : (int)strlen(start);
+        if (len <= 0 || len > 63) break;
+        dst[off++] = (uint8_t)len;
+        memcpy(dst + off, start, (size_t)len);
+        off += len;
+        if (!dot) break;
+        start = dot + 1;
+    }
+    dst[off++] = 0;
+    return off;
+}
+
+/* Send an RFC 6762 standard mDNS A-record response/announcement (QDCOUNT=0). */
+static void send_mdns_a(int sock, uint32_t ip_nbo, const struct sockaddr_in *to)
+{
+    uint8_t resp[64];
     memset(resp, 0, sizeof(resp));
 
-    /* --- header --- */
-    resp[0] = q[0]; resp[1] = q[1];                 /* id */
-    resp[2] = 0x84; resp[3] = 0x00;                 /* flags: QR, AA, unicast resp */
-    resp[4] = 0;   resp[5] = 1;                     /* QDCOUNT = 1 */
-    resp[6] = 0;   resp[7] = 1;                     /* ANCOUNT = 1 */
-    resp[8] = 0;   resp[9] = 0;                     /* NSCOUNT = 0 */
-    resp[10] = 0;  resp[11] = 0;                    /* ARCOUNT = 0 */
+    resp[2] = 0x84; resp[3] = 0x00;         /* QR=1, AA=1 */
+    resp[6] = 0;    resp[7] = 1;            /* ANCOUNT = 1 (QDCOUNT MUST be 0) */
 
     int off = 12;
-    int qname_len = 0;
-    /* find end of QNAME to copy it verbatim — walk length bytes and SKIP
-     * label data (i += 1 + len); never inspect character bytes as lengths */
-    int i = 12;
-    for (; i < qlen; ) {
-        uint8_t len = q[i];
-        if (len == 0) { i++; break; }
-        if ((len & 0xC0) == 0xC0) { i += 2; break; }  /* 2-byte compression ptr */
-        i += 1 + len;
-    }
-    qname_len = i - 12;
-    if (qname_len <= 0) return;
-    memcpy(resp + off, q + 12, (size_t)qname_len);
-    off += qname_len;
-    resp[off++] = q[qname_len + 12];                /* QTYPE hi */
-    resp[off++] = q[qname_len + 13];                /* QTYPE lo */
-    resp[off++] = q[qname_len + 14];                /* QCLASS hi */
-    resp[off++] = q[qname_len + 15];                /* QCLASS lo */
-
-    /* --- answer RR --- */
-    resp[off++] = 0xC0; resp[off++] = 0x0C;         /* NAME -> question @12 */
-    resp[off++] = 0x00; resp[off++] = 0x01;         /* TYPE = A */
-    resp[off++] = 0x80; resp[off++] = 0x01;         /* CLASS = IN + cache-flush */
+    off += write_qname(resp + off, MDNS_QNAME);
+    resp[off++] = 0x00; resp[off++] = 0x01; /* TYPE = A */
+    resp[off++] = 0x80; resp[off++] = 0x01; /* CLASS = IN + cache-flush */
     resp[off++] = 0x00; resp[off++] = 0x00;
-    resp[off++] = 0x00; resp[off++] = MDNS_TTL;     /* TTL = 120 s */
-    resp[off++] = 0x00; resp[off++] = 0x04;         /* RDLENGTH = 4 */
-    /* inet_addr() already returns NETWORK byte order — copy the 4 bytes
-     * verbatim (shifting them would reverse the address on little-endian) */
-    uint32_t ip = inet_addr(s_ip);
-    memcpy(resp + off, &ip, 4);
+    resp[off++] = 0x00; resp[off++] = MDNS_TTL;
+    resp[off++] = 0x00; resp[off++] = 0x04; /* RDLENGTH = 4 */
+    memcpy(resp + off, &ip_nbo, 4);
+    off += 4;
+
+    sendto(sock, resp, (size_t)off, 0, (const struct sockaddr *)to, sizeof(*to));
+}
+
+/* Send an RFC 6762 §6.7 legacy unicast response (src port != 5353). */
+static void send_legacy_a(int sock, const uint8_t *id, uint32_t ip_nbo,
+                          const struct sockaddr_in *to)
+{
+    uint8_t resp[96];
+    memset(resp, 0, sizeof(resp));
+
+    resp[0] = id[0]; resp[1] = id[1];
+    resp[2] = 0x84;  resp[3] = 0x00;        /* QR=1, AA=1 */
+    resp[4] = 0;     resp[5] = 1;           /* QDCOUNT = 1 */
+    resp[6] = 0;     resp[7] = 1;           /* ANCOUNT = 1 */
+
+    int off = 12;
+    off += write_qname(resp + off, MDNS_QNAME);
+    resp[off++] = 0x00; resp[off++] = 0x01; /* QTYPE = A */
+    resp[off++] = 0x00; resp[off++] = 0x01; /* QCLASS = IN */
+
+    resp[off++] = 0xC0; resp[off++] = 0x0C; /* NAME -> question @12 */
+    resp[off++] = 0x00; resp[off++] = 0x01; /* TYPE = A */
+    resp[off++] = 0x00; resp[off++] = 0x01; /* CLASS = IN (no cache-flush) */
+    resp[off++] = 0x00; resp[off++] = 0x00;
+    resp[off++] = 0x00; resp[off++] = MDNS_LEGACY_TTL;
+    resp[off++] = 0x00; resp[off++] = 0x04;
+    memcpy(resp + off, &ip_nbo, 4);
     off += 4;
 
     sendto(sock, resp, (size_t)off, 0, (const struct sockaddr *)to, sizeof(*to));
@@ -112,12 +151,26 @@ static void send_answer(int sock, const uint8_t *q, int qlen,
 
 static void mdns_task(void *arg)
 {
+    static uint8_t buf[1024];
     int sock = -1;
+    char cur_ip[16] = {0};
     char joined_ip[16] = {0};
+    uint32_t joined_gen = 0;
+    uint32_t cur_gen = 0;
+
+    struct sockaddr_in mcast = {0};
+    mcast.sin_family = AF_INET;
+    mcast.sin_port = htons(MDNS_PORT);
+    mcast.sin_addr.s_addr = inet_addr(MDNS_MCAST_ADDR);
 
     while (1) {
-        /* (Re)open the socket whenever we have an IP and it changed. */
-        if (s_ip[0] && strcmp(s_ip, joined_ip) != 0) {
+        taskENTER_CRITICAL(&s_mux);
+        snprintf(cur_ip, sizeof(cur_ip), "%s", s_ip);
+        cur_gen = s_gen;
+        taskEXIT_CRITICAL(&s_mux);
+
+        /* (Re)open the socket whenever STA IP arrives or reconnects. */
+        if (cur_ip[0] && (strcmp(cur_ip, joined_ip) != 0 || cur_gen != joined_gen)) {
             if (sock >= 0) { close(sock); sock = -1; }
             sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (sock < 0) { ESP_LOGE(TAG, "socket failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
@@ -134,76 +187,85 @@ static void mdns_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
+            struct in_addr iface_addr;
+            iface_addr.s_addr = inet_addr(cur_ip);
+            setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &iface_addr, sizeof(iface_addr));
+            uint8_t ttl = 255;
+            setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+            struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
             struct ip_mreq mreq;
             memset(&mreq, 0, sizeof(mreq));
-            mreq.imr_multiaddr.s_addr = inet_addr("224.0.0.251");
-            mreq.imr_interface.s_addr = inet_addr(s_ip);
+            mreq.imr_multiaddr.s_addr = inet_addr(MDNS_MCAST_ADDR);
+            mreq.imr_interface = iface_addr;
             if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
                 ESP_LOGW(TAG, "multicast join failed (responses still work)");
             }
-            snprintf(joined_ip, sizeof(joined_ip), "%s", s_ip);
-            ESP_LOGI(TAG, "mDNS active: %s.local -> %s", MDNS_HOSTNAME, s_ip);
+            snprintf(joined_ip, sizeof(joined_ip), "%s", cur_ip);
+            joined_gen = cur_gen;
+            ESP_LOGI(TAG, "mDNS active: %s.local -> %s", MDNS_HOSTNAME, cur_ip);
 
-            /* Gratuitous announcement so caches pick us up immediately. */
-            uint8_t ann[64];
-            memset(ann, 0, sizeof(ann));
-            ann[2] = 0x84;                          /* QR|AA */
-            ann[4] = 0; ann[5] = 1;                 /* one question */
-            const char *qn = MDNS_QNAME;
-            int off = 12;
-            /* copy as labels */
-            const char *start = qn;
-            for (;;) {
-                const char *dot = strchr(start, '.');
-                int len = dot ? (int)(dot - start) : (int)strlen(start);
-                if (len > 63) break;
-                ann[off++] = (uint8_t)len;
-                memcpy(ann + off, start, (size_t)len);
-                off += len;
-                if (!dot) break;
-                start = dot + 1;
-            }
-            ann[off++] = 0;
-            ann[off++] = 0; ann[off++] = 1;         /* QTYPE A */
-            ann[off++] = 0; ann[off++] = 1;         /* QCLASS IN */
-            struct sockaddr_in mcast = {0};
-            mcast.sin_family = AF_INET;
-            mcast.sin_port = htons(MDNS_PORT);
-            mcast.sin_addr.s_addr = inet_addr("224.0.0.251");
-            sendto(sock, ann, (size_t)off, 0, (const struct sockaddr *)&mcast, sizeof(mcast));
+            /* Gratuitous announcement so Avahi/macOS caches pick us up immediately. */
+            send_mdns_a(sock, iface_addr.s_addr, &mcast);
+        } else if (!cur_ip[0] && sock >= 0) {
+            close(sock);
+            sock = -1;
+            joined_ip[0] = 0;
         }
 
         if (sock < 0) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
 
-        uint8_t buf[256];
         struct sockaddr_in from;
         socklen_t fl = sizeof(from);
         ssize_t n = recvfrom(sock, buf, sizeof(buf), 0,
                              (struct sockaddr *)&from, &fl);
-        if (n < 13) { if (n < 0) vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+        if (n < 12) { if (n < 0) vTaskDelay(pdMS_TO_TICKS(100)); continue; }
 
+        if (buf[2] & 0x80) continue;                /* ignore responses */
         uint16_t qd = (uint16_t)((buf[4] << 8) | buf[5]);
-        if (qd == 0) continue;                      /* response/announce — ignore */
+        if (qd == 0) continue;
 
-        char qname[64];
-        int consumed = parse_qname(buf + 12, (int)n - 12, qname, sizeof(qname));
-        if (consumed < 0) continue;
-        int qend = 12 + consumed;
-        if (qend + 4 > (int)n) continue;
-        uint16_t qtype = (uint16_t)((buf[qend] << 8) | buf[qend + 1]);
+        bool matched = false;
+        bool want_unicast = false;
+        int off = 12;
+        for (uint16_t qi = 0; qi < qd && off < (int)n; qi++) {
+            char qname[64];
+            int qend = 0;
+            if (parse_qname(buf, (int)n, off, qname, sizeof(qname), &qend) != 0) break;
+            if (qend + 4 > (int)n) break;
+            uint16_t qtype  = (uint16_t)((buf[qend] << 8) | buf[qend + 1]);
+            uint16_t qclass = (uint16_t)((buf[qend + 2] << 8) | buf[qend + 3]);
+            off = qend + 4;
 
-        if (!name_matches(qname)) continue;
-        if (qtype != 1 && qtype != 255) continue;   /* A or ANY only */
-        if (!s_ip[0]) continue;                     /* offline: no answers */
+            if (name_matches(qname) && (qtype == 1 || qtype == 255)) {
+                matched = true;
+                if (qclass & 0x8000) want_unicast = true;
+            }
+        }
+        if (!matched) continue;
 
-        send_answer(sock, buf, (int)n, &from);
+        taskENTER_CRITICAL(&s_mux);
+        snprintf(cur_ip, sizeof(cur_ip), "%s", s_ip);
+        taskEXIT_CRITICAL(&s_mux);
+        if (!cur_ip[0]) continue;
+
+        uint32_t ip_nbo = inet_addr(cur_ip);
+        if (ntohs(from.sin_port) != MDNS_PORT) {
+            send_legacy_a(sock, buf, ip_nbo, &from);
+        } else {
+            send_mdns_a(sock, ip_nbo, want_unicast ? &from : &mcast);
+        }
     }
 }
 
 void js_mdns_update_ip(const char *ip)
 {
+    taskENTER_CRITICAL(&s_mux);
     if (ip) snprintf(s_ip, sizeof(s_ip), "%s", ip);
     else    s_ip[0] = 0;
+    s_gen++;
+    taskEXIT_CRITICAL(&s_mux);
 }
 
 void js_mdns_init(void)

@@ -112,8 +112,9 @@ function drawMenu() {
     var pages = Math.ceil(apps.length / PAGE_SIZE);
     var page = Math.floor(selected / PAGE_SIZE);
 
+    var clockStr = menuClock();
     display.setText(10, 10, "M5OS - App Launcher [" + (page + 1) + "/" + pages + "]", 0x07FF);
-    display.setText(230, 10, menuClock(), 0xFFE0);   // live HH:MM:SS
+    display.setText(display.width - 10 - clockStr.length * 5, 10, clockStr, 0xFFE0);
     display.drawLine(6, 28, display.width - 7, 28, 0x07FF);
 
     var first = page * PAGE_SIZE;
@@ -128,20 +129,26 @@ function drawMenu() {
         }
     }
 
-    if (lastError) display.setText(12, 182, lastError, 0xF800);
+    if (lastError) display.setText(12, 180, lastError, 0xF800);
 
-    display.setText(12, 202, "A:Run  B:Up  C:Down", 0xFFE0);
+    display.setText(12, 198, "A:Run  B:Up  C:Down", 0xFFE0);
+    var ip = wifi.ip();
+    var ipText = ip
+        ? ("IP: " + ip + " | m5fire.local | AP: 192.168.4.1")
+        : "WiFi: offline | AP: 192.168.4.1";
+    display.setText(12, 220, ipText, ip ? 0x07E0 : 0xFD20);
     display.flush();
 }
 
 function p2(v) { return v < 10 ? "0" + v : "" + v; }
 
-// Live clock for the menu header. The Fire has no RTC battery, so an
+// Live date + clock for the menu header. The Fire has no RTC battery, so an
 // unsynced clock reads 1970 — show dashes until time is sane (> 2020).
 function menuClock() {
     var n = time.now();
-    if (n.y < 2020) return "--:--:--";
-    return p2(n.h) + ":" + p2(n.mi) + ":" + p2(n.s);
+    if (n.y < 2020) return "----/--/-- --:--:--";
+    return n.y + "-" + p2(n.mo) + "-" + p2(n.d) + " " +
+           p2(n.h) + ":" + p2(n.mi) + ":" + p2(n.s);
 }
 
 console.log("M5OS menu booting...");
