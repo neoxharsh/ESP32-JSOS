@@ -156,6 +156,9 @@ function moveCursor(sel, scroll, len, delta) {
     return { sel: ns, scroll: nsc };
 }
 
+var aHoldStart = -1;
+var suppressA = false;
+
 function handleMenuButtons() {
     var bPress = false;
     if (suppressB) {
@@ -163,7 +166,27 @@ function handleMenuButtons() {
     } else {
         bPress = buttons.wasPressed(1);
     }
-    var aPress = buttons.wasPressed(0);
+    var aPress = false;
+    if (suppressA) {
+        if (!buttons.isPressed(0)) suppressA = false;
+    } else if (openFolder >= 0) {
+        if (buttons.isPressed(0)) {
+            if (aHoldStart < 0) aHoldStart = m5stack.millis();
+            else if (m5stack.millis() - aHoldStart >= 600) {
+                aHoldStart = -1;
+                suppressA = true;
+                openFolder = -1;
+                dirty = true;
+                return;
+            }
+        } else if (aHoldStart >= 0) {
+            aHoldStart = -1;
+            aPress = true;
+        }
+    } else {
+        aHoldStart = -1;
+        aPress = buttons.wasPressed(0);
+    }
     var cPress = buttons.wasPressed(2);
 
     if (openFolder < 0) {

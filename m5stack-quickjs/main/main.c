@@ -266,6 +266,7 @@ JSValue js_console_log(JSContext *ctx, JSValueConst this_val,
 }
 
 void app_loop(void) {
+    int64_t loop_t0 = esp_timer_get_time();
     /* Feature-batch services that ride the main loop:
      * - freeze-watchdog heartbeat (reboots if the loop ever stalls)
      * - debounced settings save
@@ -310,9 +311,13 @@ void app_loop(void) {
         g_loop_pending_free = JS_UNDEFINED;
     }
 
-    /* Always delay to let display flush and avoid hogging the CPU, 
-       even if no JS loop is registered */
-    vTaskDelay(pdMS_TO_TICKS(16));  /* ~60 FPS target */
+    /* Pace to ~60 FPS when idle, without adding extra sleep after slow SPI flushes */
+    int64_t elapsed_ms = (esp_timer_get_time() - loop_t0) / 1000;
+    if (elapsed_ms < 16) {
+        vTaskDelay(pdMS_TO_TICKS(16 - (int)elapsed_ms));
+    } else {
+        taskYIELD();
+    }
 }
 
 void app_main(void) {

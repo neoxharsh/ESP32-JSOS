@@ -632,6 +632,75 @@ static JSValue js_display_set_text(JSContext *ctx, JSValueConst this_val, int ar
     return JS_UNDEFINED;
 }
 
+/* Helper: extract raw bytes from TypedArray or ArrayBuffer */
+static uint8_t *get_buf_ptr(JSContext *ctx, JSValueConst val, size_t *out_len)
+{
+    size_t off = 0, len = 0, bpe = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &off, &len, &bpe);
+    if (!JS_IsException(ab)) {
+        size_t total = 0;
+        uint8_t *p = JS_GetArrayBuffer(ctx, &total, ab);
+        JS_FreeValue(ctx, ab);
+        if (!p || off + len > total) return NULL;
+        *out_len = len;
+        return p + off;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return JS_GetArrayBuffer(ctx, out_len, val);
+}
+
+/* display.blitIndexed(x, y, w, h, scale, indicesUint8, paletteUint16) */
+static JSValue js_display_blit_indexed(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (!display_ready || !g_fb || argc < 7) return JS_UNDEFINED;
+    int32_t ox = 0, oy = 0, w = 0, h = 0, scale = 1;
+    JS_ToInt32(ctx, &ox, argv[0]);
+    JS_ToInt32(ctx, &oy, argv[1]);
+    JS_ToInt32(ctx, &w, argv[2]);
+    JS_ToInt32(ctx, &h, argv[3]);
+    JS_ToInt32(ctx, &scale, argv[4]);
+    if (w <= 0 || h <= 0 || scale <= 0) return JS_UNDEFINED;
+
+    size_t idx_len = 0, pal_bytes = 0;
+    const uint8_t *idx = get_buf_ptr(ctx, argv[5], &idx_len);
+    const uint16_t *pal = (const uint16_t *)get_buf_ptr(ctx, argv[6], &pal_bytes);
+    if (!idx || !pal || idx_len < (size_t)w * (size_t)h || pal_bytes < 2) {
+        return JS_ThrowTypeError(ctx, "blitIndexed: invalid buffer/palette");
+    }
+    size_t pal_len = pal_bytes >> 1;
+
+    if (scale == 1 && ox == 0 && oy == 0 && w == DISP_W && h == DISP_H) {
+        for (int i = 0; i < DISP_W * DISP_H; i++) {
+            uint8_t c = idx[i];
+            g_fb[i] = pal[c < pal_len ? c : pal_len - 1];
+        }
+        return JS_UNDEFINED;
+    }
+
+    for (int sy = 0; sy < h; sy++) {
+        int dy0 = oy + sy * scale;
+        if (dy0 >= DISP_H) break;
+        if (dy0 + scale <= 0) continue;
+        const uint8_t *row = idx + sy * w;
+        for (int sx = 0; sx < w; sx++) {
+            int dx0 = ox + sx * scale;
+            if (dx0 >= DISP_W) break;
+            if (dx0 + scale <= 0) continue;
+            uint8_t c = row[sx];
+            uint16_t col = pal[c < pal_len ? c : pal_len - 1];
+            int y_end = dy0 + scale; if (y_end > DISP_H) y_end = DISP_H;
+            int x_end = dx0 + scale; if (x_end > DISP_W) x_end = DISP_W;
+            int y_beg = dy0 < 0 ? 0 : dy0;
+            int x_beg = dx0 < 0 ? 0 : dx0;
+            for (int yy = y_beg; yy < y_end; yy++) {
+                uint16_t *dst = &g_fb[yy * DISP_W + x_beg];
+                for (int xx = x_beg; xx < x_end; xx++) *dst++ = col;
+            }
+        }
+    }
+    return JS_UNDEFINED;
+}
+
 void js_display_init(JSContext *ctx)
 {
     /* Register display functions with QuickJS */
@@ -648,6 +717,7 @@ void js_display_init(JSContext *ctx)
         JS_CFUNC_DEF("setText",       4, js_display_set_text),
         JS_CFUNC_DEF("setTextSize",   1, js_display_set_text_size),
         JS_CFUNC_DEF("drawImage",     6, js_display_draw_image),
+        JS_CFUNC_DEF("blitIndexed",   7, js_display_blit_indexed),
         JS_CFUNC_DEF("flush",         0, js_display_flush),
     };
     JS_SetPropertyFunctionList(ctx, display_obj, display_funcs, countof(display_funcs));
