@@ -185,6 +185,50 @@ static JSValue js_crypto_random_uuid(JSContext *ctx, JSValueConst this_val,
     return JS_NewString(ctx, uuid);
 }
 
+static JSValue js_crypto_random_float(JSContext *ctx, JSValueConst this_val,
+                                      int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    uint64_t r = 0;
+    esp_fill_random(&r, sizeof(r));
+    double u = (double)(r >> 11) * (1.0 / 9007199254740992.0); /* [0.0, 1.0) */
+    if (argc == 0) return JS_NewFloat64(ctx, u);
+
+    double a = 0.0, b = 1.0;
+    if (argc == 1) {
+        if (JS_ToFloat64(ctx, &b, argv[0]) != 0) return JS_EXCEPTION;
+        return JS_NewFloat64(ctx, u * b);
+    }
+    if (JS_ToFloat64(ctx, &a, argv[0]) != 0) return JS_EXCEPTION;
+    if (JS_ToFloat64(ctx, &b, argv[1]) != 0) return JS_EXCEPTION;
+    return JS_NewFloat64(ctx, a + u * (b - a));
+}
+
+static JSValue js_crypto_random_int(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "randomInt(min, max?)");
+    int32_t lo = 0, hi = 0;
+    if (argc == 1) {
+        if (JS_ToInt32(ctx, &hi, argv[0]) != 0 || hi <= 0) {
+            return JS_ThrowRangeError(ctx, "randomInt(max): max must be > 0");
+        }
+        hi--;
+    } else {
+        if (JS_ToInt32(ctx, &lo, argv[0]) != 0 || JS_ToInt32(ctx, &hi, argv[1]) != 0 || hi < lo) {
+            return JS_ThrowRangeError(ctx, "randomInt(min, max): require min <= max");
+        }
+    }
+    uint64_t span = (uint64_t)((int64_t)hi - (int64_t)lo) + 1ULL;
+    uint32_t limit = (uint32_t)(0x100000000ULL - (0x100000000ULL % span));
+    uint32_t r = 0;
+    do {
+        esp_fill_random(&r, sizeof(r));
+    } while (r >= limit && span <= 0xFFFFFFFFULL);
+    return JS_NewInt32(ctx, (int32_t)((int64_t)lo + (int64_t)(r % span)));
+}
+
 static JSValue hash_common(JSContext *ctx, int argc, JSValueConst *argv, int is_sha1)
 {
     if (argc < 1) return JS_ThrowTypeError(ctx, "expected data argument");
@@ -508,6 +552,8 @@ void js_crypto_init(JSContext *ctx)
     JSValue obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, obj, "randomBytes", JS_NewCFunction(ctx, js_crypto_random_bytes, "randomBytes", 1));
     JS_SetPropertyStr(ctx, obj, "randomUUID", JS_NewCFunction(ctx, js_crypto_random_uuid, "randomUUID", 0));
+    JS_SetPropertyStr(ctx, obj, "randomFloat", JS_NewCFunction(ctx, js_crypto_random_float, "randomFloat", 2));
+    JS_SetPropertyStr(ctx, obj, "randomInt", JS_NewCFunction(ctx, js_crypto_random_int, "randomInt", 2));
     JS_SetPropertyStr(ctx, obj, "sha256", JS_NewCFunction(ctx, js_crypto_sha256, "sha256", 2));
     JS_SetPropertyStr(ctx, obj, "sha1", JS_NewCFunction(ctx, js_crypto_sha1, "sha1", 2));
     JS_SetPropertyStr(ctx, obj, "hmacSha256", JS_NewCFunction(ctx, js_crypto_hmac_sha256, "hmacSha256", 3));

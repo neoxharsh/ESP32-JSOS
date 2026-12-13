@@ -59,7 +59,7 @@ static JSValue js_mag_setup(JSContext *ctx, JSValueConst this_val, int argc, JSV
         ESP_LOGE(TAG, "no ACK at 0x%02X", addr);
         return JS_FALSE;
     }
-    vTaskDelay(pdMS_TO_TICKS(5));   /* Bosch: 3 ms start-up time */
+    vTaskDelay(pdMS_TO_TICKS(10) + 1);   /* >= 10 ms (> 3 ms Bosch start-up even at 100 Hz tick) */
 
     /* 2. Identify. */
     uint8_t id = 0;

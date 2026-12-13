@@ -1,106 +1,57 @@
-# SESSION HANDOFF — M5Stack QuickJS OS (M5OS)
+# SESSION HANDOFF & TRANSFER DOC — M5Stack QuickJS OS (ESP32-JSOS)
 
-**Date:** Dec 12, 2026 night (session 5 — ROLLBACK to v17; compact below)
-**Purpose:** everything a fresh session needs to continue. Permanent docs:
-`PROJECT_TRANSFER_FINAL.md` (hardware map, JS API, fix log §4A–4K). This file
-= transient state + gotchas + next steps.
+**Updated:** Dec 13, 2026 (`main`)
+**Full API & Setup Reference:** [`DEVELOPMENT_MANUAL.md`](DEVELOPMENT_MANUAL.md)
+**Purpose:** Single-source transfer document tracking architecture, verified workflow rules, **Completed Features**, and the **Pending Feature / Library Roadmap** so any new session can resume cleanly without starting from scratch.
 
 ---
 
-## 📌 SESSION COMPACT — Dec 12 night (session 5 — rollback to committed v17)
+## 1. Current Hardware & Repo Architecture
 
-**Read this first. Below the "— HISTORY —" marker: previous sessions' docs
-(still-valid reference: §4 hardware truth, §5 gotchas G1–G21).**
+- **Board:** M5Stack Fire (`ESP32-D0WD` rev v1.0, 16 MB Flash DIO 40 MHz, 4 MB PSRAM, ILI9342C `320x240` SPI LCD, IP5306 @ `0x75`, IMU SH200Q/MPU6886 @ `0x6C`, BMM150 mag @ `0x10`, 10× SK6812/WS2812B LEDs on GPIO15, SD SPI2 w/ display bus-sharing).
+- **Network Access:** LAN Wi-Fi (`m5fire.local` / STA IP via NVS `"wifi_cfg"` fallback + AP `M5Stack-QuickJS` / `quickjs123` @ `192.168.4.1`). HTTP Web IDE on port `80`, TCP REPL on port `3333`.
+- **Firmware / App Separation:**
+  - `m5stack-quickjs/main/` builds `m5stack-quickjs.bin` (`0x10000` factory / `0x520000` `ota_0` / `0x7a0000` `ota_1`, `0x280000` per OTA slot, ~31% free).
+  - `m5stack-quickjs/apps/` (`<dir>/*.js` + `main.js`) + `m5stack-quickjs/lib/` (`/storage/lib/*.js`) build strictly separately into `storage.bin` (`0x310000`, `2 MB` FAT+WL).
+  - Prebuilt artifacts live in `m5stack-quickjs/dist/`. **Never** commit `wifi.json`, credentials, or the untracked root `build/` folder.
 
-### Repo state
-- **main = `b9ebd6a`** ("M5OS v17: feature batch") — definitive codebase per
-  user decision. **Pushed to GitHub** (origin/main = b9ebd6a; this also
-  published c1cc082, which had been unpushed). Working tree clean except
-  THIS file (session-5 doc edits left uncommitted on purpose).
-- **`archive/v17n-v18-work`** — LOCAL branch, NOT pushed (it contains
-  storage_configs/wifi.json = Wi-Fi password). Holds all uncommitted work:
-  - **v17c→v17n device fixes**: BRG neopixel order, NTP 4× retry, WAV-recorder
-    pacing (board-reset fix), TLS cert bundle (HTTPS weather), menu-clock
-    guard, REPL fixes, lwIP TCP_SND_BUF=23040 (blank-page fix), socket bumps.
-  - **v18 SPIFFS migration** (abandoned but complete & proven working):
-    official ESP-IDF docs workflow (spiffs_create_partition_image →
-    spiffsgen.py), flat layout, storage_configs/, tools/make_burner_image.sh,
-    simplified storage init (no boot-time erases).
-  - tonight's flash-saga forensics (this doc's earlier v18 revision).
-- **main does NOT carry the v17c→v17n fixes** — user knows: HTTPS weather,
-  correct neopixel colors, wavrec-no-reset etc. are archive-only until
-  cherry-picked (user's call, any time).
-- v18 artifacts remain on disk (git-ignored): `m5stack-quickjs/dist/
-  m5os_fire_burner.bin` (merged burner image, 5.06 MB @ 0x0), build trees.
+### Build, Deploy & Verify Workflow
+1. **Build:**
+   ```bash
+   cd m5stack-quickjs && source ~/.espressif/python_env/idf5.3_py3.13_env/bin/activate && source ~/esp-idf/export.sh && idf.py build
+   cp build/m5stack-quickjs.bin build/storage.bin dist/
+   ```
+2. **Validate Web UI JS before build/OTA:** extract `WEB_PAGE[]` from `main/web_ui.h` and run `node --check`.
+3. **Wi-Fi OTA (preferred for firmware updates):** `curl -f -X POST --data-binary @m5stack-quickjs/dist/m5stack-quickjs.bin http://m5fire.local/api/ota` (always ask user before flashing/OTA/rebooting).
+4. **Storage App/Lib Upload (when updating JS files without USB flash):** use `/api/mkdir` + `/api/upload?path=<dir>&name=<file>` on `http://m5fire.local`.
+5. **USB Flash (`115200` baud if flash-chip latch check fails):** see `DEVELOPMENT_MANUAL.md` §4.2.
+6. **Workflow Rule:** Work feature-by-feature: create -> test live -> add multiple examples -> verify -> update `DEVELOPMENT_MANUAL.md` & this file -> commit & push (`dist/` included) -> ask user before starting next item.
 
-### Board state
-- On-board firmware = **b9ebd6a v17** (boot log: "App version: b9ebd6a") —
-  matches main. Boots fine; WiFi connects (**192.168.0.239**, rssi ~-50);
-  NTP syncs; mDNS live. User: "lot of other things work in this build."
-- **Storage = the sick FAT+WL volume** (session-4 era): directory listing
-  works (web file browser shows files) but **file-content reads fail** —
-  main.js: `ftell=-1` → "No main.js found" → built-in demo instead of the
-  menu; settings.json unparseable → overwritten with defaults; wifi.json
-  partially read (tz lost). = WL-state corruption documented in session 4.
-  NOT a firmware bug of the committed build.
-- **PENDING (user-run command):**
-  `esptool --chip esp32 -p /dev/ttyUSB0 -b 921600 erase_region 0x310000 0x200000`
-  (IDF env per G8) → firmware self-heals ONCE (format + embedded deploy →
-  menu in ~20 s; AP mode, no wifi.json) → push wifi.json via serial PUT
-  (pattern: `/tmp/opencode/push_wificonfig.py`) → reboot → LAN.
-  User backups: `/tmp/opencode/dev_settings.json`, `dev_record.wav`,
-  `wifi_new.json`.
+---
 
-### Session 5 in brief
-User wanted M5Burner-style flashing + the official-docs SPIFFS storage
-image. Built v18 (SPIFFS per ESP-IDF docs; merged burner image; image
-contained all apps + wifi.json + settings.json). Flashed via esptool
-(921600 + erase-all + verify — succeeded 3×). It WORKED: image mounted
-directly, device on LAN with everything pre-configured. Then within ~10
-min: progressive flash-read failures (all-0xFF reads, HTTP endpoints dying,
-"Cannot run" apps) and two ROM "flash read err, 1000" boot loops
-(Manufacturer 00) — recovered only by full power removal. User, citing that
-committed v17 never showed these issues and is "more stable", chose
-rollback: main reset to b9ebd6a + pushed; work preserved on the archive
-branch. Firmware self-heal/auto-recovery was discussed at length — user is
-skeptical of it (wipes data on transient errors; heavy boot-time erase).
+## 2. Roadmap Tracker — Done vs Pending
 
-### Hardware truth updates (tonight — fold into §4/§5)
-- **Flash-chip latching is real and recurring**: ESP32 answers esptool
-  (sync/MAC/stub OK) while flash reads fail (Manufacturer 00). Recovery =
-  FULL power removal. **USB-unplug alone may NOT be enough on the Fire —
-  the battery (IP5306) can keep it powered; a 13 s USB-only cycle left it
-  latched, a longer full power-off recovered it.** Power button does
-  nothing while USB is connected (official).
-- **CP2104 USB bridge drops mid-operation** under load (dmesg: disconnect +
-  re-enumerate during an erase) → esptool "Packet content transfer
-  stopped"; retry after re-enumeration works.
-- **Proven flash pattern**: gate-check `flash_id` first; then
-  `write_flash --erase-all --verify --flash_mode dio --flash_freq 40m
-  --flash_size 16MB` @ **921600** (1152000 w/o erase-all died mid-write
-  once; 921600 + erase-all + verify succeeded 3×).
-- Transient all-0xFF storage reads occur right after flash sessions even
-  when writes verify clean — check chip state before blaming images.
+### Done
+- [x] **Core M5OS Hardware & Net Bring-up:** Display ILI9342C SPI (`__builtin_bswap16` RGB565 fix), Input A/B/C, NeoPixel GRB wire order + `neopixel.progress()`, NVS `"wifi_cfg"` + `/api/wifi/forget`, `WIFI_PS_NONE` + PSRAM Wi-Fi/lwIP buffers, full Mozilla TLS CA bundle + HTTPS body capture, RFC 6762 mDNS (`m5fire.local`), auto-NTP 4-attempt retry (`js_time.c`), SPI2-safe microSD navigator (`apps/tools/sd.js`).
+- [x] **Image Decoding (`js_image.c`, `js_net.c`):** `display.drawImage()` (`stb_image` JPEG/PNG/BMP/GIF), `net.getBytes()`, `net.download()`, `apps/web/webimg.js`, SD image viewing in `sd.js`.
+- [x] **Folder-Driven Launcher & Full-Screen Web IDE (`apps/main.js`, `main.c`, `web_ui.h`, `js_transfer.c`, `js_repl.c`):**
+  - Reorganized `apps/` into `/storage/apps/{hardware,media,tools,visuals,web}/`; `main.js` builds folders dynamically via `fs.list()`, `main.c` resolves 1 subfolder deep for bare names, and `main.js` exports `globalThis.m5osRunApp` / `globalThis.m5osBackToMenu`.
+  - Fixed httpd upload stack (`8192`) & `%2F` URL decoding; added `POST /api/eval` (`js_repl_eval_sync`), PackBits16 RLE `/api/screen?fmt=rle`, full-viewport collapsible/resizable/shiftable Web IDE with folder tree, autocomplete, syntax highlight, REPL & live logs.
+- [x] **Roadmap #1 — ES6 Module Loader (`/storage/lib/` & `/sd/lib/`):** `JS_SetModuleLoaderFunc` in `js_app_loader.c`, `m5stack-quickjs/lib/{math.js,ui.js}`, Web IDE `lib/` workspace view, examples: `apps/visuals/cube3d.js` (`IMU+MAG` orientation + auto-spin), `apps/tools/sysmon.js`, `apps/media/easing_leds.js`.
+- [x] **Roadmap #2 — Native `crypto` Module (`js_crypto.c`, `mbedtls` + hardware RNG):** `randomBytes`, `randomUUID`, `randomFloat`, `randomInt`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` (standard + URL-safe), `aesEncrypt`/`Decrypt` (AES-128/192/256-GCM), `totp` (RFC 6238); examples: `apps/tools/cryptobench.js` (7/7 KAT PASS), `apps/tools/totp.js`, `apps/web/jwtdemo.js`.
 
-### Open items (pick up here)
-1. Finish board provisioning (erase_region → self-heal → serial-push
-   wifi.json → LAN). [pending user command]
-2. Cherry-pick decision: v17c→v17n fixes into main or not. [user]
-3. Archive branch → push to GitHub? (strip wifi.json first if concerned.)
-4. Hardware follow-up (standing): power delivery — cable/battery/source.
-   Latches + USB drops + session-4 episodes all point there; chip/board
-   replacement is the endgame if latching continues.
-5. SPIFFS/burner-image path if revisited: everything on
-   `archive/v17n-v18-work` (its SESSION_HANDOFF "v18" section has the
-   full build/flash recipes).
-
-### Key locations
-- Repo: `~/Projects/ESP32-JSOS` (main = b9ebd6a + archive branch).
-- `/tmp/opencode/`: push_wificonfig.py (serial PUT), dev_settings.json,
-  dev_record.wav, wifi_new.json, flash logs (flash_v18_spiffs.log,
-  flash_final.log, gate_*.log), flash_readback.bin, storage_readback.bin.
-- IDF: `~/esp-idf` (v5.3 + LOCAL sta_info cast fix in esp_wpa_main.c —
-  re-apply if IDF is ever reinstalled). Build env per gotcha G8.
+### Pending (Next Items — Ask User Before Starting Each)
+- [ ] **Roadmap #3 — BLE Car Control Implementation (`js_ble.c` GATT Client + Controller Apps):** Extend `ble` with GATT service/characteristic discovery, `write(uuid, data, noResp?)`, `read(uuid)`, `subscribe(uuid, cb)` (NimBLE central), plus a BLE RC Car controller app (supporting both 3-button driving and IMU tilt-wheel steering + throttle, paired with Web/REPL diagnostics).
+- [ ] **Roadmap #4 — Enhanced 3-Button + IMU UX (`lib/gestures.js` + `ui.js` Softkey Bar):** Reusable tap / double-tap / long-hold / auto-repeat / 2-button chord (`A+C`) detector, aligned 3-column bottom softkey labels above buttons A/B/C, hold-to-scrub IMU tilt slider, and IMU shake detector + examples.
+- [ ] **Roadmap #5 — `esp-dsp` (`ulab`-style `dsp` C Module):** `espressif/esp-dsp` `Float32Array` vector ops, matrices, FIR/IIR filters, real/complex FFT (pair with mic spectrum analyzer & IMU+Mag AHRS fusion examples).
+- [ ] **Roadmap #6 — Timers (`setTimeout` / `setInterval` / `clearTimeout` / `clearInterval`):** Non-blocking C timer queue drained in `app_loop()` (`main.c`) + examples.
+- [ ] **Roadmap #7 — QR Code Generator (`qrcodegen`):** Small ~3 KB C QR encoder (`display.drawQR()` or `qr` module) + Wi-Fi Join / URL share examples.
+- [ ] **Roadmap #8 — Compression (`tinfl` / `miniz` / `uzlib`):** Inflate/gzip decompression for compressed `.gz` web payloads or SD assets + examples.
+- [ ] **Roadmap #9 — WebSockets (`esp_websocket_client` + HTTPD `/ws`):** Real-time client & server WebSockets for Home Assistant / live remote control + examples.
+- [ ] **Roadmap #10 — 2D Sprite / Bitmap Blitter & Custom Fonts (`js_display.c`):** PSRAM offscreen sprite sheets, alpha blit, rotated bitmaps, custom fonts for 60 FPS games/dashboards.
+- [ ] **Roadmap #11 — Binary Serialization (`protobuf-c` / CBOR):** Compact binary telemetry over MQTT/BLE/HTTP using IDF's built-in `protobuf-c` component.
+- [ ] **Roadmap #12 — SQLite (`sqlite3` on `/sd/` microSD):** Offline SQL telemetry/notes storage for PSRAM+SD.
+- [ ] **Standing Firmware Fix (`js_audio.c`):** Port WAV recorder pacing and task stack sizing (`wavrec` reset fix) from `archive/v17n-v18-work`.
 
 ---
 

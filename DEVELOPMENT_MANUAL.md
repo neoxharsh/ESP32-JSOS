@@ -590,6 +590,8 @@ Hardware RNG (`esp_fill_random`) + `mbedtls` cryptographic primitives (`js_crypt
 | --- | --- |
 | `crypto.randomBytes(len)` | Returns `Uint8Array(len)` (`0..65536`) filled from hardware RNG. |
 | `crypto.randomUUID()` | Returns lowercase RFC 4122 v4 UUID string. |
+| `crypto.randomFloat([min, ]max)` | Uniform hardware-RNG float in `[0, 1)`, `[0, max)`, or `[min, max)` (53-bit `esp_fill_random`; unlike unseeded boot `Math.random()`). |
+| `crypto.randomInt([min, ]max)` | Unbiased hardware-RNG integer in `[0, max)` or inclusive `[min, max]`. |
 | `crypto.sha256(data, fmt?)` | SHA-256 digest (`fmt`: `"hex"` default, `"bytes"` `Uint8Array`, `"base64"`). |
 | `crypto.sha1(data, fmt?)` | SHA-1 digest (`fmt`: `"hex"`, `"bytes"`, `"base64"`). |
 | `crypto.hmacSha256(key, data, fmt?)` | HMAC-SHA256 tag (`fmt`: `"hex"`, `"bytes"`, `"base64"`). |
@@ -673,7 +675,7 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 - **HTTPD Upload Stack Fix (`js_transfer.c`):** Increased `httpd` `stack_size` from `4096` to `8192`, set `recv_wait_timeout = 15`, and moved `upload_body` buffer off the stack to prevent stack-overflow panics during FatFS+WL writes.
 - **Web IDE & REPL Hardening (`web_ui.h`, `js_repl.c`, `js_transfer.c`):** Fixed `js_repl.c` result offset overwrite, `select()` WDT tight-spin, and bind retry; added `url_decode()` (`query_val`) so URL-encoded paths (`apps%2F...`) work across all endpoints, `js_repl_eval_sync()` (`POST /api/eval`), `GET /api/screen?fmt=rle` PackBits16 RLE fast screen mirror, and full-viewport **Editor** tab (collapsible folder tree + `+ File` / `+ Dir`, syntax highlighting, M5OS API auto-complete, line numbers, snippets, find, `m5osRunApp` Save & live hot-run, generous REPL console + live log tail, `320x240` screen mirror, draggable splitters, Side/Bottom shift, Swap, pane collapse & per-pane maximize persisted in `localStorage`).
 - **ES6 Module Loader & Libraries (`js_app_loader.c`, `lib/`, `web_ui.h`):** Registered `JS_SetModuleLoaderFunc()` supporting bare (`/storage/lib/` & `/sd/lib/`), `lib/`, relative `./`, and absolute VFS imports; added `/storage/lib/` to Web IDE workspace tree; added `lib/math.js`, `lib/ui.js`, and 3 example apps (`apps/visuals/cube3d.js`, `apps/tools/sysmon.js`, `apps/media/easing_leds.js`).
-- **Native `crypto` Module (`js_crypto.c`, `js_crypto.h`):** Exposed hardware RNG + `mbedtls` primitives (`randomBytes`, `randomUUID`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` w/ URL-safe mode, `aesEncrypt`/`Decrypt` AES-GCM, and `totp`) with Web IDE autocomplete/highlight and 3 examples (`apps/tools/totp.js`, `apps/tools/cryptobench.js`, `apps/web/jwtdemo.js`).
+- **Native `crypto` Module (`js_crypto.c`, `js_crypto.h`):** Exposed hardware RNG + `mbedtls` primitives (`randomBytes`, `randomUUID`, `randomFloat`, `randomInt`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` w/ URL-safe mode, `aesEncrypt`/`Decrypt` AES-GCM, and `totp`), updated `apps/visuals/cube3d.js` with `IMU+MAG` orientation + tare, and added 3 crypto examples (`apps/tools/totp.js`, `apps/tools/cryptobench.js`, `apps/web/jwtdemo.js`).
 
-### Remaining Items from `SESSION_HANDOFF.md` (`archive/v17n-v18-work`)
-1. `m5stack-quickjs/main/js_audio.c` — fix WAV recorder pacing and task stack sizing (`wavrec` reset fix).
+### Pending Roadmap
+Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #3 `esp-dsp` through #10 `sqlite3`, plus `js_audio.c` WAV recorder pacing fix).

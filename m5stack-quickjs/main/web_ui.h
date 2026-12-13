@@ -402,7 +402,7 @@ static const char WEB_PAGE[] =
 " time:['now()','epoch()','set(y,mo,d,h,mi,s)','tz(min?)','sync(srv?,ms?)'],"
 " settings:['get(k)','set(k,v)','all()','save()'],"
 " watchdog:['beat()','status()'],"
-" crypto:['randomBytes(n)','randomUUID()','sha256(d,f?)','sha1(d,f?)','hmacSha256(k,d,f?)','base64Encode(d,url?)','base64Decode(s,txt?)','aesEncrypt(k,iv,p)','aesDecrypt(k,iv,c,txt?)','totp(b32,ep?,dig?,st?)'],"
+" crypto:['randomBytes(n)','randomUUID()','randomFloat(min?,max?)','randomInt(min,max?)','sha256(d,f?)','sha1(d,f?)','hmacSha256(k,d,f?)','base64Encode(d,url?)','base64Decode(s,txt?)','aesEncrypt(k,iv,p)','aesDecrypt(k,iv,c,txt?)','totp(b32,ep?,dig?,st?)'],"
 " temp:['read()']"
 "};"
 "var acItems=[],acIdx=0,acStart=0;"

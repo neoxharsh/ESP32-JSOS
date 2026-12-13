@@ -46,10 +46,13 @@ function runSuite() {
     test("TOTP RFC6238 vector", function () {
         return crypto.totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59, 8, 30) === "94287082";
     });
-    test("UUIDv4 + randomBytes", function () {
+    test("UUID + randomFloat/Int", function () {
         var u = crypto.randomUUID();
         var rb = crypto.randomBytes(64);
-        return u.length === 36 && u[14] === "4" && rb.length === 64;
+        var rf = crypto.randomFloat(10, 20);
+        var ri = crypto.randomInt(1, 6);
+        return u.length === 36 && u[14] === "4" && rb.length === 64 &&
+               rf >= 10 && rf < 20 && ri >= 1 && ri <= 6;
     });
 }
 
