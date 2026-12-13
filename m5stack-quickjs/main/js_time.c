@@ -277,12 +277,25 @@ static time_t s_last_auto_sync = 0;
 static void ntp_auto_task(void *arg)
 {
     s_auto_running = true;
-    const char *server = js_settings_get_str("ntpServer", NTP_DEFAULT_SERVER);
+    /* Copy the server string — settings can change under a running task. */
+    char server_buf[64];
+    snprintf(server_buf, sizeof(server_buf), "%s",
+             js_settings_get_str("ntpServer", NTP_DEFAULT_SERVER));
+
     time_t epoch = 0;
-    if (js_time_sync_core(server, 5000, &epoch)) {
+    bool ok = false;
+    /* Retry with backoff: the first attempt fires right after GOT_IP and can
+     * race newly-initialized DNS/routing; recover without waiting for reconnect. */
+    static const int delays_ms[] = { 0, 3000, 8000, 20000 };
+    for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+        if (delays_ms[attempt] > 0) vTaskDelay(pdMS_TO_TICKS(delays_ms[attempt]));
+        ESP_LOGI(TAG, "auto-NTP attempt %d/4 (%s)", attempt + 1, server_buf);
+        ok = js_time_sync_core(server_buf, 6000, &epoch);
+    }
+    if (ok) {
         s_last_auto_sync = epoch;
     } else {
-        ESP_LOGW(TAG, "auto-NTP failed — retries on next reconnect");
+        ESP_LOGW(TAG, "auto-NTP failed after 4 attempts — retries on next reconnect");
     }
     s_auto_running = false;
     vTaskDelete(NULL);

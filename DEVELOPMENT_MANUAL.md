@@ -171,7 +171,8 @@ When the device is reachable at `http://m5fire.local/` (or its STA/AP IP):
 - **`wifi` (`js_wifi.c`):**
   - `startScan()`, `scanBusy()`, `scanResults()`, `connect(ssid, pass?)`, `disconnect()`, `status()` (`{ state, ssid, ip, rssi }`), `ip()`, `saveConfig(ssid, pass?, tz?)`, `loadConfig()`
 - **`time` (`js_time.c`):**
-  - `now()` -> `{ epoch, y, mo, d, h, mi, s, wd }`
+  - `now()` -> `{ epoch, y, mo, d, h, mi, s, wd }`, `sync(server?, timeoutMs?) -> { ok, epoch, error }`
+  - `js_time_auto_sync()` copies `ntpServer` locally and retries up to 4 times with backoff (`0`, `3000`, `8000`, `20000` ms, `6000` ms timeout each) on `IP_EVENT_STA_GOT_IP`.
 
 ### 7.3 Web Server (`js_transfer.c`) & TCP REPL (`js_repl.c`)
 - **HTTP server** (`httpd_config_t`: `max_open_sockets = 6`, `max_uri_handlers = 28`, `send_wait_timeout = 15`):
@@ -199,8 +200,8 @@ When the device is reachable at `http://m5fire.local/` (or its STA/AP IP):
 - **HTTPS / TLS Body Capture:** Enabled full Mozilla CA bundle in PSRAM + software MPI and captured HTTP response bodies in `http_ev_cb` (verified with `weather.js`).
 - **mDNS (`m5fire.local`):** Updated `js_mdns.c` to emit RFC 6762 compliant responses (`QDCOUNT=0`, multicast to `224.0.0.251:5353` on `IP_MULTICAST_IF`, multi-question + compression support).
 - **Launcher UI (`apps/main.js`):** Added `YYYY-MM-DD HH:MM:SS` date/time in top header and bottom IP/AP footer (`IP: <sta_ip> | m5fire.local | AP: 192.168.4.1`).
+- **Auto-NTP Reliability (`js_time.c`):** Added local `ntpServer` copy and 4-attempt backoff retry (`0/3/8/20` s, `6` s timeout) on boot/GOT_IP.
 
 ### Remaining Items from `SESSION_HANDOFF.md` (`archive/v17n-v18-work`)
 1. `m5stack-quickjs/main/js_repl.c` — fix result offset overwrite, `select()` WDT panic after ~5 s connection, bind retry/logging.
 2. `m5stack-quickjs/main/js_audio.c` — fix WAV recorder pacing and task stack sizing (`wavrec` reset fix).
-3. `m5stack-quickjs/main/js_time.c` — add 4x NTP auto-sync retry with backoff.
