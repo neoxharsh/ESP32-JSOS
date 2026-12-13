@@ -45,7 +45,7 @@
 - `m5stack-quickjs.bin` contains **no embedded JS apps**.
 - `m5stack-quickjs/main/CMakeLists.txt` stages `apps/` and generates `build/storage.bin` via `fatfs_create_spiflash_image(storage ...)`:
   - `apps/main.js` -> `/storage/main.js` (boot launcher)
-  - All other `apps/*.js` -> `/storage/apps/<name>.js`
+  - Subfolders `apps/<dir>/*.js` (`hardware/`, `media/`, `tools/`, `visuals/`, `web/`) -> `/storage/apps/<dir>/<name>.js` (and any loose `apps/*.js` -> `/storage/apps/<name>.js`)
 - Built binaries must be copied into `m5stack-quickjs/dist/` before committing release artifacts.
 
 ---
@@ -153,7 +153,9 @@ If the board is unresponsive right after `Hard resetting via RTS pin...`, unplug
 ## 5. Boot Launcher (`apps/main.js`) & App Lifecycle
 
 Every JS app registers a frame callback with `m5stack.setLoop(fn)` (runs every ~16 ms in `app_loop()`, with `js_watchdog_beat()`, `js_settings_tick()`, and `js_repl_poll()`).
-- Inside `apps/main.js`: **A** launches the selected app, **B/C** scroll pages (`PAGE_SIZE = 5`), **hold B for 1 s** inside any running app returns to the menu.
+- Apps live in category subfolders directly on flash (`/storage/apps/hardware/`, `/storage/apps/media/`, `/storage/apps/tools/`, `/storage/apps/visuals/`, `/storage/apps/web/`, plus any user-created `/storage/apps/<dir>/`). Loose `/storage/apps/*.js` files are grouped under **Other**.
+- `apps/main.js` scans `/storage/apps/` dynamically on boot via `fs.list("apps")` and `fs.list("apps/" + dir)` and renders folders and apps straight from flash (adding a new folder in Web IDE or Files tab immediately appears as a folder in the launcher). **A** opens folder / runs app / returns via `..`, **B/C** scroll, **hold B for 1 s** inside any running app returns to the folder.
+- Because `js_run_app()` evaluates modules with `JS_EVAL_TYPE_MODULE` (isolated top-level scope), `apps/main.js` exports `globalThis.m5osRunApp(app)` and `globalThis.m5osBackToMenu()` so the Web IDE (`Save & Run` / `Menu`) and REPL can launch folder apps cleanly while preserving the hold-B exit hook. `js_m5stack_run_app()` in `main.c` also resolves bare names (e.g. `bootApp = "fire"`) by searching 1 subfolder deep inside `/storage/apps/<dir>/<name>.js`.
 - Header shows `YYYY-MM-DD HH:MM:SS` (`----/--/-- --:--:--` until NTP sync); footer (`y = 220`) shows `IP: <sta_ip> | m5fire.local | AP: 192.168.4.1` (green) or `WiFi: offline | AP: 192.168.4.1` (orange).
 
 Minimal app skeleton:
@@ -207,6 +209,7 @@ Colors are 16-bit RGB565 integers. Built-in constants on `display`:
 | `display.drawCircle(cx, cy, r, color)` | Circle outline. |
 | `display.setTextSize(scale)` | Set text scale `1..8` (5x7 bitmap font; default is `2`). |
 | `display.setText(x, y, text, color)` | Draw ASCII string into framebuffer (`\n` advances line). |
+| `display.drawImage(src, x?, y?, maxW?, maxH?, fit?)` | Decode JPEG (baseline/progressive), PNG, BMP, or GIF (`src` = file path, `ArrayBuffer`, or `TypedArray`) and blit into framebuffer -> `{ ok, w, h, drawnW, drawnH, error? }`. |
 | `display.flush()` | Stream PSRAM framebuffer to the LCD over SPI DMA. |
 
 Example:
@@ -217,6 +220,10 @@ display.setTextSize(2);
 display.setText(20, 20, "Hello M5OS", display.WHITE);
 display.drawCircle(160, 140, 40, display.YELLOW);
 display.flush();
+
+// Draw an image from storage/SD or an ArrayBuffer:
+var res = display.drawImage("photo.jpg", 0, 0, 320, 240);
+if (res.ok) display.flush();
 ```
 
 ---
@@ -400,7 +407,9 @@ Supports both HTTP and HTTPS (mbedTLS + Mozilla CA bundle in PSRAM).
 | Function | Description |
 | --- | --- |
 | `net.get(url, timeoutMs?)` | HTTP/HTTPS GET -> `{ ok, status, body, bytes, ms, error }`. |
-| `net.post(url, body, contentType?, timeoutMs?)` | HTTP/HTTPS POST -> `{ ok, status, body, bytes, ms, error }` (`contentType` def `"application/json"`). |
+| `net.getBytes(url, timeoutMs?, maxBytes?)` | HTTP/HTTPS binary GET -> `{ ok, status, data (ArrayBuffer), bytes, ms, error }` (`maxBytes` def `512 KB`, max `1 MB`). |
+| `net.download(url, path, timeoutMs?, maxBytes?)` | Stream HTTP/HTTPS response directly to `/storage/<path>` (or absolute `/sd/...`) -> `{ ok, status, path, bytes, ms, error }`. |
+| `net.post(url, body, contentType?, timeoutMs?)` | HTTP/HTTPS POST -> `{ ok, status, body, bytes, ms, error }` (`contentType` def `"application/octet-stream"`). |
 | `net.getJSON(url, timeoutMs?)` | GET + `JSON.parse(body)` -> `{ ok, data, status, ms, error }`. |
 | `net.tcping(host, port?, timeoutMs?)` | TCP connect probe (`port` def `80`, `timeoutMs` def `3000`) -> `{ ok, ms, error }`. |
 
@@ -409,6 +418,13 @@ Example:
 var res = net.getJSON("https://api.open-meteo.com/v1/forecast?latitude=22.3072&longitude=73.1812&current_weather=true", 8000);
 if (res.ok && res.data) {
     console.log("Temp:", res.data.current_weather.temperature);
+}
+
+var pic = net.getBytes("https://picsum.photos/320/240", 12000);
+if (pic.ok && pic.data) {
+    display.clear(0);
+    display.drawImage(pic.data, 0, 0, 320, 240);
+    display.flush();
 }
 ```
 
@@ -554,11 +570,13 @@ console.log("beats:", wd.beats, "timeout:", wd.timeoutMs);
 ## 7. HTTP Web API & TCP REPL Reference
 
 ### 7.1 HTTP Endpoints (`js_transfer.c`)
-Available on `http://m5fire.local/`, STA IP, and `http://192.168.4.1/` (`max_open_sockets = 6`, `send_wait_timeout = 15`):
+Available on `http://m5fire.local/`, STA IP, and `http://192.168.4.1/` (`stack_size = 8192`, `max_open_sockets = 6`, `recv_wait_timeout = 15`, `send_wait_timeout = 15`):
 
 | Method & Route | Description |
 | --- | --- |
-| `GET /` | Built-in Web File Manager / Console / OTA UI (`web_ui.h`) |
+| `GET /` | Built-in Web IDE, File Manager, Live Console, Screen Mirror & OTA UI (`web_ui.h`) |
+| `POST /api/eval` | Evaluate JS snippet on main QuickJS loop (`js_repl_eval_sync`) -> `{ ok, err, output }` |
+| `GET /api/screen` | Stream raw `320x240` RGB565 framebuffer (`153,600` B), or `?fmt=rle` for fast PackBits16 RLE |
 | `GET /api/list?path=<rel>` | List `/storage/<rel>` (`entries: [{ name, size, dir }]`) |
 | `GET /api/download?path=<rel>` | Download file from `/storage` |
 | `POST /api/upload?path=<dir>&name=<rel>` | Write raw request body to `/storage/<dir>/<rel>` (auto-creates dirs) |
@@ -604,8 +622,12 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 - **mDNS (`m5fire.local`):** Updated `js_mdns.c` to emit RFC 6762 compliant responses (`QDCOUNT=0`, multicast to `224.0.0.251:5353` on `IP_MULTICAST_IF`, multi-question + compression support).
 - **Launcher UI (`apps/main.js`):** Added `YYYY-MM-DD HH:MM:SS` date/time in top header and bottom IP/AP footer (`IP: <sta_ip> | m5fire.local | AP: 192.168.4.1`).
 - **Auto-NTP Reliability (`js_time.c`):** Added local `ntpServer` copy and 4-attempt backoff retry (`0/3/8/20` s, `6` s timeout) on boot/`GOT_IP`.
-- **microSD Browser (`apps/sd.js`):** Added SD file/folder navigator and text previewer (using short mount/read/unmount snapshots so SPI2 returns to the LCD each frame).
+- **microSD Browser (`apps/sd.js`):** Added SD file/folder navigator, text previewer, and image viewer (`.jpg/.png/.bmp/.gif` using short mount/read/unmount snapshots so SPI2 returns to the LCD each frame).
+- **Image Decoding & Web Picture Viewer (`js_image.c`, `js_net.c`, `apps/webimg.js`):** Added `display.drawImage()` (`stb_image` PSRAM decoder supporting JPEG baseline/progressive, PNG, BMP, GIF), `net.getBytes()` / `net.download()`, and `apps/webimg.js` for random HTTPS web photos.
+- **Display RGB565 SPI Endianness Fix (`js_display.c`):** Added `__builtin_bswap16` in `js_display_hw_flush()` when filling `g_dma_buf` so `g_fb` native host RGB565 words stream big-endian over SPI (fixes swapped red/green/cyan/photo colors).
+- **Folder-Driven App Structure (`apps/<dir>/`, `main.c`, `apps/main.js`):** Reorganized all 35 apps into `/storage/apps/{hardware,media,tools,visuals,web}/`; `apps/main.js` builds menus directly from flash directories via `fs.list`, `main.c` `js_m5stack_run_app()` scans 1 subfolder deep for bare app names, and `main.js` exports `globalThis.m5osRunApp` / `globalThis.m5osBackToMenu` so module-scoped apps launch cleanly from the Web IDE.
+- **HTTPD Upload Stack Fix (`js_transfer.c`):** Increased `httpd` `stack_size` from `4096` to `8192`, set `recv_wait_timeout = 15`, and moved `upload_body` buffer off the stack to prevent stack-overflow panics during FatFS+WL writes.
+- **Web IDE & REPL Hardening (`web_ui.h`, `js_repl.c`, `js_transfer.c`):** Fixed `js_repl.c` result offset overwrite, `select()` WDT tight-spin, and bind retry; added `url_decode()` (`query_val`) so URL-encoded paths (`apps%2F...`) work across all endpoints, `js_repl_eval_sync()` (`POST /api/eval`), `GET /api/screen?fmt=rle` PackBits16 RLE fast screen mirror, and full-viewport **Editor** tab (collapsible folder tree + `+ File` / `+ Dir`, syntax highlighting, M5OS API auto-complete, line numbers, snippets, find, `m5osRunApp` Save & live hot-run, generous REPL console + live log tail, `320x240` screen mirror, draggable splitters, Side/Bottom shift, Swap, pane collapse & per-pane maximize persisted in `localStorage`).
 
 ### Remaining Items from `SESSION_HANDOFF.md` (`archive/v17n-v18-work`)
-1. `m5stack-quickjs/main/js_repl.c` — fix result offset overwrite, `select()` WDT panic after ~5 s connection, bind retry/logging.
-2. `m5stack-quickjs/main/js_audio.c` — fix WAV recorder pacing and task stack sizing (`wavrec` reset fix).
+1. `m5stack-quickjs/main/js_audio.c` — fix WAV recorder pacing and task stack sizing (`wavrec` reset fix).

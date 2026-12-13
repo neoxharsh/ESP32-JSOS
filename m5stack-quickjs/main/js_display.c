@@ -36,6 +36,7 @@
 #include "driver/spi_master.h"
 
 #include "js_display.h"
+#include "js_image.h"
 
 #ifndef countof
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
@@ -399,8 +400,14 @@ void js_display_hw_flush(void)
     set_address_window(0, 0, DISP_W - 1, DISP_H - 1);
     for (int y = 0; y < DISP_H; y += FLUSH_CHUNK_LINES) {
         int lines = (DISP_H - y < FLUSH_CHUNK_LINES) ? (DISP_H - y) : FLUSH_CHUNK_LINES;
-        memcpy(g_dma_buf, &g_fb[y * DISP_W], lines * DISP_W * sizeof(uint16_t));
-        push_pixel_data(g_dma_buf, lines * DISP_W);
+        const uint16_t *src = &g_fb[y * DISP_W];
+        size_t px_cnt = (size_t)lines * DISP_W;
+        /* ILI9342C SPI expects big-endian RGB565; byte-swap while filling the
+         * internal-RAM DMA bounce buffer so g_fb remains native host RGB565. */
+        for (size_t i = 0; i < px_cnt; i++) {
+            g_dma_buf[i] = __builtin_bswap16(src[i]);
+        }
+        push_pixel_data(g_dma_buf, px_cnt);
     }
 }
 
@@ -410,6 +417,7 @@ static inline void fb_set_pixel(int x, int y, uint16_t color)
     g_fb[y * DISP_W + x] = color;
 }
 
+uint16_t *js_display_framebuffer(void) { return g_fb; }
 int js_display_width(void)  { return DISP_W; }
 int js_display_height(void) { return DISP_H; }
 
@@ -639,6 +647,7 @@ void js_display_init(JSContext *ctx)
         JS_CFUNC_DEF("drawCircle",    4, js_display_draw_circle),
         JS_CFUNC_DEF("setText",       4, js_display_set_text),
         JS_CFUNC_DEF("setTextSize",   1, js_display_set_text_size),
+        JS_CFUNC_DEF("drawImage",     6, js_display_draw_image),
         JS_CFUNC_DEF("flush",         0, js_display_flush),
     };
     JS_SetPropertyFunctionList(ctx, display_obj, display_funcs, countof(display_funcs));

@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
 #include <math.h>
@@ -53,10 +54,37 @@
 #include "js_temp.h"
 #include "js_neopixel.h"
 #include "js_audio.h"
+#include "js_repl.h"
+#include "js_display.h"
 #include "web_ui.h"
 
 static const char *TAG = "js-transfer";
 static SemaphoreHandle_t g_file_lock;
+
+static void url_decode(char *s)
+{
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            char hex[3] = { r[1], r[2], 0 };
+            *w++ = (char)strtol(hex, NULL, 16);
+            r += 3;
+        } else if (*r == '+') {
+            *w++ = ' ';
+            r++;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = 0;
+}
+
+static esp_err_t query_val(const char *query, const char *key, char *out, size_t outlen)
+{
+    esp_err_t err = httpd_query_key_value(query, key, out, outlen);
+    if (err == ESP_OK) url_decode(out);
+    return err;
+}
 
 /* ------------------------------------------------------------------ */
 /* Path validation (everything lives under /storage)                   */
@@ -149,7 +177,7 @@ static FILE *open_upload_rel(const char *rel) {
 }
 
 static esp_err_t upload_body(httpd_req_t *req, FILE *file) {
-    char buffer[1024];
+    static char buffer[1024];   /* callers hold g_file_lock */
     int remaining = req->content_len;
     while (remaining > 0) {
         int want = remaining > (int)sizeof(buffer) ? sizeof(buffer) : remaining;
@@ -197,7 +225,7 @@ static esp_err_t api_list(httpd_req_t *req)
 {
     char query[160] = {0}, rel[128] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "path", rel, sizeof(rel));
+    query_val(query, "path", rel, sizeof(rel));
 
     if (!relpath_ok(rel, true)) {
         send_json(req, "{\"error\":\"bad path\"}");
@@ -279,8 +307,8 @@ static esp_err_t api_upload(httpd_req_t *req)
 {
     char query[256] = {0}, dir[128] = {0}, name[160] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "path", dir, sizeof(dir));
-    httpd_query_key_value(query, "name", name, sizeof(name));
+    query_val(query, "path", dir, sizeof(dir));
+    query_val(query, "name", name, sizeof(name));
 
     if (!relpath_ok(dir, true) || !relpath_ok(name, false)) {
         send_json(req, "{\"ok\":false,\"error\":\"bad path\"}");
@@ -312,7 +340,7 @@ static esp_err_t api_delete(httpd_req_t *req)
 {
     char query[192] = {0}, rel[128] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "path", rel, sizeof(rel));
+    query_val(query, "path", rel, sizeof(rel));
 
     if (!relpath_ok(rel, false)) {
         send_json(req, "{\"ok\":false,\"error\":\"bad path\"}");
@@ -478,7 +506,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
 {
     char query[128], name[64];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-        httpd_query_key_value(query, "name", name, sizeof(name)) != ESP_OK) {
+        query_val(query, "name", name, sizeof(name)) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing name");
         return ESP_OK;
     }
@@ -518,7 +546,7 @@ static esp_err_t api_download(httpd_req_t *req)
 {
     char query[192] = {0}, rel[128] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "path", rel, sizeof(rel));
+    query_val(query, "path", rel, sizeof(rel));
 
     if (!relpath_ok(rel, false)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad path");
@@ -557,8 +585,8 @@ static esp_err_t api_rename(httpd_req_t *req)
 {
     char query[384] = {0}, rel[128] = {0}, newname[96] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "path", rel, sizeof(rel));
-    httpd_query_key_value(query, "name", newname, sizeof(newname));
+    query_val(query, "path", rel, sizeof(rel));
+    query_val(query, "name", newname, sizeof(newname));
 
     if (!relpath_ok(rel, false) || !comp_ok(newname, strlen(newname))) {
         send_json(req, "{\"ok\":false,\"error\":\"bad path/name\"}");
@@ -605,7 +633,7 @@ static esp_err_t api_mkdir(httpd_req_t *req)
 {
     char query[192] = {0}, rel[128] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "path", rel, sizeof(rel));
+    query_val(query, "path", rel, sizeof(rel));
 
     if (!relpath_ok(rel, false)) {
         send_json(req, "{\"ok\":false,\"error\":\"bad path\"}");
@@ -622,7 +650,7 @@ static esp_err_t api_logs(httpd_req_t *req)
 {
     char query[64] = {0}, since_s[16] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
-    httpd_query_key_value(query, "since", since_s, sizeof(since_s));
+    query_val(query, "since", since_s, sizeof(since_s));
     uint32_t total = js_logbuf_count();
     uint32_t start = (uint32_t)atoi(since_s);
     if (start > total) start = total;          /* client caught up */
@@ -812,6 +840,119 @@ static esp_err_t api_firmware_backup(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* Evaluate JS on the main QuickJS loop and return captured console + result. */
+static esp_err_t api_eval(httpd_req_t *req)
+{
+    int len = req->content_len;
+    if (len <= 0 || len > 32768) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad code size (1..32768)\"}");
+        return ESP_OK;
+    }
+    char *code = heap_caps_malloc((size_t)len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!code) code = heap_caps_malloc((size_t)len + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!code) {
+        send_json(req, "{\"ok\":false,\"error\":\"oom\"}");
+        return ESP_OK;
+    }
+    int got = 0;
+    while (got < len) {
+        int r = httpd_req_recv(req, code + got, len - got);
+        if (r <= 0) { heap_caps_free(code); send_json(req, "{\"ok\":false,\"error\":\"recv failed\"}"); return ESP_OK; }
+        got += r;
+    }
+    code[got] = 0;
+
+    char out[1024] = {0};
+    bool ok = js_repl_eval_sync(code, 5000, out, sizeof(out));
+    heap_caps_free(code);
+
+    if (!ok) {
+        send_json(req, "{\"ok\":false,\"error\":\"eval timed out (loop busy?)\"}");
+        return ESP_OK;
+    }
+    bool is_err = (strncmp(out, "ERR:", 4) == 0) || (strstr(out, "\nERR:") != NULL);
+    char esc[2048];
+    json_escape_into(out, esc, sizeof(esc));
+    char *resp = heap_caps_malloc(sizeof(esc) + 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) resp = heap_caps_malloc(sizeof(esc) + 64, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!resp) { send_json(req, "{\"ok\":false,\"error\":\"oom\"}"); return ESP_OK; }
+    snprintf(resp, sizeof(esc) + 64, "{\"ok\":true,\"err\":%s,\"output\":\"%s\"}",
+             is_err ? "true" : "false", esc);
+    send_json(req, resp);
+    heap_caps_free(resp);
+    return ESP_OK;
+}
+
+/* Stream the live 320x240 RGB565 framebuffer (?fmt=rle for PackBits16 RLE). */
+static esp_err_t api_screen(httpd_req_t *req)
+{
+    uint16_t *fb = js_display_framebuffer();
+    int w = js_display_width(), h = js_display_height();
+    if (!fb || w <= 0 || h <= 0) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "display not ready");
+        return ESP_OK;
+    }
+    char query[64] = {0}, fmt[16] = {0};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    query_val(query, "fmt", fmt, sizeof(fmt));
+
+    httpd_resp_set_type(req, "application/octet-stream");
+    if (strcmp(fmt, "rle") == 0) {
+        static uint16_t out[2048];
+        size_t o = 0;
+        size_t total = (size_t)w * (size_t)h;
+        size_t i = 0;
+        while (i < total) {
+            if (i + 1 < total && fb[i] == fb[i + 1]) {
+                uint16_t c = fb[i];
+                size_t run = 2;
+                while (i + run < total && fb[i + run] == c && run < 0x7FFF) run++;
+                if (o + 2 > 2048) {
+                    if (httpd_resp_send_chunk(req, (const char *)out, (ssize_t)(o * 2)) != ESP_OK) return ESP_FAIL;
+                    o = 0;
+                }
+                out[o++] = (uint16_t)(0x8000u | run);
+                out[o++] = c;
+                i += run;
+            } else {
+                size_t lit = 1;
+                while (i + lit < total && lit < 0x7FFF) {
+                    if (i + lit + 2 < total && fb[i + lit] == fb[i + lit + 1] && fb[i + lit] == fb[i + lit + 2]) break;
+                    lit++;
+                }
+                if (o + 1 > 2048) {
+                    if (httpd_resp_send_chunk(req, (const char *)out, (ssize_t)(o * 2)) != ESP_OK) return ESP_FAIL;
+                    o = 0;
+                }
+                out[o++] = (uint16_t)lit;
+                for (size_t k = 0; k < lit; k++) {
+                    if (o >= 2048) {
+                        if (httpd_resp_send_chunk(req, (const char *)out, (ssize_t)(o * 2)) != ESP_OK) return ESP_FAIL;
+                        o = 0;
+                    }
+                    out[o++] = fb[i + k];
+                }
+                i += lit;
+            }
+        }
+        if (o > 0) {
+            if (httpd_resp_send_chunk(req, (const char *)out, (ssize_t)(o * 2)) != ESP_OK) return ESP_FAIL;
+        }
+        httpd_resp_send_chunk(req, NULL, 0);
+        return ESP_OK;
+    }
+
+    const int chunk_rows = 20;
+    for (int y = 0; y < h; y += chunk_rows) {
+        int rows = (h - y < chunk_rows) ? (h - y) : chunk_rows;
+        if (httpd_resp_send_chunk(req, (const char *)&fb[y * w], (ssize_t)rows * w * 2) != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* Serial PUT task (unchanged protocol)                                */
 /* ------------------------------------------------------------------ */
@@ -857,8 +998,10 @@ static void wifi_start(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     /* 6 sockets handles parallel boot API fetches (/api/list, /status, /ota);
      * 15 s send timeout avoids aborting large responses on brief Wi-Fi stalls. */
+    config.stack_size = 8192;   /* 4096 default overflows during FatFS + WL writes */
     config.max_open_sockets = 6;
     config.max_uri_handlers = 28;
+    config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "httpd start failed");
@@ -886,6 +1029,8 @@ static void wifi_start(void) {
     httpd_uri_t ota_status = { .uri = "/api/ota/status", .method = HTTP_GET,  .handler = api_ota_status };
     httpd_uri_t ota_post = { .uri = "/api/ota", .method = HTTP_POST, .handler = api_ota_post };
     httpd_uri_t fw_backup = { .uri = "/api/firmware/backup", .method = HTTP_GET, .handler = api_firmware_backup };
+    httpd_uri_t eval_post = { .uri = "/api/eval", .method = HTTP_POST, .handler = api_eval };
+    httpd_uri_t screen_get = { .uri = "/api/screen", .method = HTTP_GET, .handler = api_screen };
 
     httpd_register_uri_handler(server, &root);
     httpd_register_uri_handler(server, &legacy);
@@ -908,6 +1053,8 @@ static void wifi_start(void) {
     httpd_register_uri_handler(server, &ota_status);
     httpd_register_uri_handler(server, &ota_post);
     httpd_register_uri_handler(server, &fw_backup);
+    httpd_register_uri_handler(server, &eval_post);
+    httpd_register_uri_handler(server, &screen_get);
 
     ESP_LOGI(TAG, "file manager: http://192.168.4.1/ (AP: M5Stack-QuickJS / quickjs123)");
 }

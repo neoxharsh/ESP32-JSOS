@@ -9,6 +9,7 @@ idf_component_register(
          "js_app_loader.c"
          "js_transfer.c"
          "js_display.c"
+         "js_image.c"
          "js_input.c"
          "js_mem.c"
          "js_i2c.c"

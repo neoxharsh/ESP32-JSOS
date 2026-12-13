@@ -10,12 +10,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 #include "quickjs.h"
 #include "js_repl.h"
@@ -29,8 +32,18 @@ static const char *TAG = "js-repl";
 
 extern JSContext *g_ctx;   /* provided by main.c */
 
+typedef struct {
+    char *code;
+    char *out;
+    size_t outsz;
+    SemaphoreHandle_t done;
+    bool cancelled;
+} repl_sync_req_t;
+
 static QueueHandle_t s_q_in = NULL;    /* char* lines to evaluate (main task) */
 static QueueHandle_t s_q_out = NULL;   /* char* responses to send (server task) */
+static QueueHandle_t s_q_sync = NULL;  /* repl_sync_req_t* for web /api/eval */
+static SemaphoreHandle_t s_sync_mux = NULL;
 static volatile bool s_capturing = false;
 static char s_capture_buf[REPL_OUT_MAX];
 static int s_capture_len = 0;
@@ -123,14 +136,19 @@ bool js_repl_capturing(void)
     return s_capturing;
 }
 
-static void repl_eval_line(const char *line)
+static void repl_eval_to_buf(const char *code, char *resp, size_t respsz)
 {
-    JSValue res = JS_Eval(g_ctx, line, strlen(line), "<repl>", JS_EVAL_TYPE_GLOBAL);
+    s_capture_len = 0;
+    s_capture_buf[0] = 0;
+    s_capturing = true;
+    JSValue res = JS_Eval(g_ctx, code, strlen(code), "<repl>", JS_EVAL_TYPE_GLOBAL);
+    s_capturing = false;
 
-    char resp[REPL_OUT_MAX];
     int o = 0;
+    if (respsz > 0) resp[0] = 0;
     if (s_capture_len > 0) {
-        o += snprintf(resp + o, sizeof(resp) - (size_t)o, "%s", s_capture_buf);
+        o += snprintf(resp + o, respsz - (size_t)o, "%s", s_capture_buf);
+        if (o >= (int)respsz) o = (int)respsz - 1;
         s_capture_len = 0;
         s_capture_buf[0] = 0;
     }
@@ -138,8 +156,7 @@ static void repl_eval_line(const char *line)
     if (JS_IsException(res)) {
         JSValue e = JS_GetException(g_ctx);
         const char *msg = JS_ToCString(g_ctx, e);
-        snprintf(resp + o, sizeof(resp) - (size_t)o, "%sERR: %s\n",
-                 o ? "" : "", msg ? msg : "?");
+        snprintf(resp + o, respsz - (size_t)o, "ERR: %s\n", msg ? msg : "?");
         JS_FreeCString(g_ctx, msg);
         JS_FreeValue(g_ctx, e);
     } else {
@@ -148,12 +165,13 @@ static void repl_eval_line(const char *line)
                      JS_IsNull(res) || JS_IsUndefined(res) ||
                      JS_IsFunction(g_ctx, res) || JS_IsSymbol(res);
         if (plain) {
-            val_to_str(g_ctx, res, resp + o, (int)sizeof(resp) - (size_t)o, 0);
+            val_to_str(g_ctx, res, resp + o, (int)respsz - o, 0);
+            o = (int)strlen(resp);
         } else {
             char *js = value_to_json(g_ctx, res);
             if (js) {
                 int n = (int)strlen(js);
-                if (o + n < (int)sizeof(resp) - 1) {
+                if (o + n < (int)respsz - 2) {
                     memcpy(resp + o, js, (size_t)n);
                     o += n;
                 }
@@ -161,12 +179,17 @@ static void repl_eval_line(const char *line)
             }
         }
         if (o == 0 || resp[o - 1] != '\n') {
-            snprintf(resp + o, sizeof(resp) - (size_t)o, "\n");
+            snprintf(resp + o, respsz - (size_t)o, "\n");
         }
         JS_FreeValue(g_ctx, res);
     }
+}
 
-    /* Queue the response for the server task. */
+static void repl_eval_line(const char *line)
+{
+    char resp[REPL_OUT_MAX];
+    repl_eval_to_buf(line, resp, sizeof(resp));
+
     char *out = strdup(resp);
     if (out && s_q_out) {
         if (xQueueSend(s_q_out, &out, 0) != pdTRUE) free(out);
@@ -175,15 +198,69 @@ static void repl_eval_line(const char *line)
     }
 }
 
+bool js_repl_eval_sync(const char *code, int timeout_ms, char *out, size_t outsz)
+{
+    if (!code || !s_q_sync || !s_sync_mux || !out || outsz == 0) return false;
+    repl_sync_req_t *req = calloc(1, sizeof(*req));
+    if (!req) return false;
+    req->code = strdup(code);
+    req->out = out;
+    req->outsz = outsz;
+    req->done = xSemaphoreCreateBinary();
+    if (!req->code || !req->done) {
+        free(req->code);
+        if (req->done) vSemaphoreDelete(req->done);
+        free(req);
+        return false;
+    }
+
+    if (xQueueSend(s_q_sync, &req, pdMS_TO_TICKS(500)) != pdTRUE) {
+        free(req->code);
+        vSemaphoreDelete(req->done);
+        free(req);
+        return false;
+    }
+
+    if (xSemaphoreTake(req->done, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+        free(req->code);
+        vSemaphoreDelete(req->done);
+        free(req);
+        return true;
+    }
+
+    xSemaphoreTake(s_sync_mux, portMAX_DELAY);
+    req->cancelled = true;
+    xSemaphoreGive(s_sync_mux);
+    return false;
+}
+
 void js_repl_poll(void)
 {
-    if (!s_q_in) return;
-    char *line = NULL;
-    while (xQueueReceive(s_q_in, &line, 0) == pdTRUE && line) {
-        s_capturing = true;
-        repl_eval_line(line);
-        s_capturing = false;
-        free(line);
+    if (s_q_in) {
+        char *line = NULL;
+        while (xQueueReceive(s_q_in, &line, 0) == pdTRUE && line) {
+            repl_eval_line(line);
+            free(line);
+        }
+    }
+    if (s_q_sync) {
+        repl_sync_req_t *req = NULL;
+        while (xQueueReceive(s_q_sync, &req, 0) == pdTRUE && req) {
+            char buf[REPL_OUT_MAX];
+            repl_eval_to_buf(req->code, buf, sizeof(buf));
+            xSemaphoreTake(s_sync_mux, portMAX_DELAY);
+            bool dead = req->cancelled;
+            if (!dead) {
+                snprintf(req->out, req->outsz, "%s", buf);
+                xSemaphoreGive(req->done);
+            }
+            xSemaphoreGive(s_sync_mux);
+            if (dead) {
+                free(req->code);
+                vSemaphoreDelete(req->done);
+                free(req);
+            }
+        }
     }
 }
 
@@ -198,21 +275,36 @@ static void repl_server_task(void *arg)
         "Type JavaScript, Enter to evaluate. 'exit' quits.\r\n"
         "Try: wifi.status()  time.now()  m5stack.memInfo()  fs.list()\r\n";
 
-    int lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (lsock < 0) {
-        ESP_LOGE(TAG, "repl socket() failed");
-        vTaskDelete(NULL);
-        return;
-    }
-    int one = 1;
-    setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in sa = {0};
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = INADDR_ANY;
-    sa.sin_port = htons(REPL_PORT);
-    if (bind(lsock, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lsock, 1) != 0) {
-        ESP_LOGE(TAG, "repl bind/listen failed");
+    int lsock = -1;
+    int bound = 0;
+    for (int attempt = 1; attempt <= 3 && !bound; attempt++) {
+        lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (lsock < 0) {
+            ESP_LOGE(TAG, "repl socket() failed (attempt %d/3, errno %d)", attempt, errno);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+        int one = 1;
+        setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in sa = {0};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = INADDR_ANY;
+        sa.sin_port = htons(REPL_PORT);
+        int brc = bind(lsock, (struct sockaddr *)&sa, sizeof(sa));
+        int lrc = (brc == 0) ? listen(lsock, 1) : -1;
+        int err = errno;
+        if (brc == 0 && lrc == 0) {
+            bound = 1;
+            break;
+        }
+        ESP_LOGE(TAG, "repl bind/listen failed (attempt %d/3: bind=%d listen=%d errno %d)",
+                 attempt, brc, lrc, err);
         close(lsock);
+        lsock = -1;
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+    if (!bound) {
+        ESP_LOGE(TAG, "repl giving up — JS console unavailable this boot");
         vTaskDelete(NULL);
         return;
     }
@@ -237,20 +329,18 @@ static void repl_server_task(void *arg)
             continue;
         }
 
-        fd_set rs, ws;
-        FD_ZERO(&rs); FD_ZERO(&ws);
+        fd_set rs;
+        FD_ZERO(&rs);
         FD_SET(client, &rs);
-        FD_SET(client, &ws);
         struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
-        int act = select(client + 1, &rs, &ws, NULL, &tv);
+        /* rs ONLY: checking write readiness tight-spins IDLE1 into task WDT panic. */
+        int act = select(client + 1, &rs, NULL, NULL, &tv);
 
         /* 1. Send any queued responses. */
-        if (act > 0 && FD_ISSET(client, &ws)) {
-            char *resp = NULL;
-            while (xQueueReceive(s_q_out, &resp, 0) == pdTRUE && resp) {
-                send(client, resp, strlen(resp), 0);
-                free(resp);
-            }
+        char *resp = NULL;
+        while (xQueueReceive(s_q_out, &resp, 0) == pdTRUE && resp) {
+            send(client, resp, strlen(resp), 0);
+            free(resp);
         }
 
         /* 2. Receive input lines. */
@@ -298,5 +388,7 @@ void js_repl_start(void)
     if (s_q_in) return;
     s_q_in = xQueueCreate(REPL_QUEUE_LEN, sizeof(char *));
     s_q_out = xQueueCreate(REPL_QUEUE_LEN, sizeof(char *));
+    s_q_sync = xQueueCreate(4, sizeof(repl_sync_req_t *));
+    s_sync_mux = xSemaphoreCreateMutex();
     xTaskCreate(repl_server_task, "js-repl", 4096, NULL, 4, NULL);
 }

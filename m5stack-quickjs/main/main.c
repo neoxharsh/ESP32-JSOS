@@ -7,6 +7,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -190,21 +192,49 @@ static JSValue js_m5stack_mem_info(JSContext *ctx, JSValueConst this_val,
 /* m5stack.runApp(name) — evaluate /storage/apps/<name>.js (or /storage/<name>).
  * The menu (main.js) uses this to launch apps; the app's setLoop() call is
  * intercepted by the menu's JS-level override, so the shell keeps control. */
+static bool has_js_ext(const char *name) {
+    size_t n = strlen(name);
+    return n >= 3 && strcasecmp(name + n - 3, ".js") == 0;
+}
+
 static JSValue js_m5stack_run_app(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv) {
     if (argc < 1) return JS_ThrowTypeError(ctx, "runApp(name)");
     const char *name = JS_ToCString(ctx, argv[0]);
     if (!name) return JS_EXCEPTION;
 
-    char path[96];
-    if (strstr(name, ".js")) snprintf(path, sizeof(path), "/storage/apps/%s", name);
-    else                     snprintf(path, sizeof(path), "/storage/apps/%s.js", name);
+    bool has_ext = has_js_ext(name);
+    char path[320];
+    if (has_ext) snprintf(path, sizeof(path), "/storage/apps/%s", name);
+    else         snprintf(path, sizeof(path), "/storage/apps/%s.js", name);
 
     int rc = js_run_app(path);
+    if (rc != 0 && !strchr(name, '/')) {
+        /* Search one subfolder level under /storage/apps/<dir>/<name>.js */
+        DIR *d = opendir("/storage/apps");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char sub[320];
+                snprintf(sub, sizeof(sub), "/storage/apps/%s", de->d_name);
+                struct stat st;
+                if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    if (has_ext) snprintf(path, sizeof(path), "/storage/apps/%s/%s", de->d_name, name);
+                    else         snprintf(path, sizeof(path), "/storage/apps/%s/%s.js", de->d_name, name);
+                    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                        rc = js_run_app(path);
+                        break;
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
     if (rc != 0) {
-        /* Fallback: root of storage (e.g. uploaded "menu.js" without .js suffix handling) */
-        if (strstr(name, ".js")) snprintf(path, sizeof(path), "/storage/%s", name);
-        else                     snprintf(path, sizeof(path), "/storage/%s.js", name);
+        /* Fallback: root of storage */
+        if (has_ext) snprintf(path, sizeof(path), "/storage/%s", name);
+        else         snprintf(path, sizeof(path), "/storage/%s.js", name);
         rc = js_run_app(path);
     }
     JS_FreeCString(ctx, name);

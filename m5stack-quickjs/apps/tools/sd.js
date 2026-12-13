@@ -17,10 +17,17 @@ var sdInfo = null;     // { totalMB, freeMB } | null
 var errMsg = "";
 
 var viewMode = false;
+var imgMode = false;
+var imgMeta = "";
 var viewName = "";
 var viewLines = [];
 var viewTop = 0;
 var VIEW_ROWS = 12;
+
+function isImageName(name) {
+    var low = name.toLowerCase();
+    return /\.(jpg|jpeg|png|bmp|gif)$/.test(low);
+}
 
 var bDownAt = -1;
 var prevB = false;
@@ -64,7 +71,41 @@ function loadDir(path) {
     entries = cwd ? [{ name: "..", dir: true, size: 0, parent: true }].concat(res) : res;
 }
 
+function openImage(entry) {
+    var rel = cwd ? (cwd + "/" + entry.name) : entry.name;
+    display.clear(0x0000);
+    display.setTextSize(1);
+    display.setText(14, 108, "Loading " + clipText(entry.name, 36) + "...", 0xFFE0);
+    display.flush();
+
+    display.clear(0x0000);
+    var res = withSD(function () {
+        return display.drawImage("/sd/" + rel, 0, 24, 320, 190);
+    });
+    if (!res || !res.ok) {
+        errMsg = (res && res.error) ? res.error : (errMsg || "Image load failed");
+        return;
+    }
+    viewName = entry.name;
+    imgMeta = res.w + "x" + res.h + " (" + fmtSize(entry.size) + ")";
+    imgMode = true;
+    viewMode = false;
+
+    display.fillRect(0, 0, 320, 22, 0x0000);
+    display.setText(8, 7, clipText(viewName, 36), 0x07FF);
+    display.setText(display.width - 8 - imgMeta.length * 5, 7, imgMeta, 0x07E0);
+    display.drawLine(0, 22, 319, 22, 0x07FF);
+    display.fillRect(0, 215, 320, 25, 0x0000);
+    display.drawLine(0, 215, 319, 215, 0x2104);
+    display.setText(10, 222, "A:Back  HoldB:Menu", 0xFFE0);
+    display.flush();
+}
+
 function openFile(entry) {
+    if (isImageName(entry.name)) {
+        openImage(entry);
+        return;
+    }
     if (entry.size > 32768) {
         viewName = entry.name;
         viewLines = [
@@ -125,9 +166,11 @@ function moveSel(delta) {
 
 function handleInput() {
     if (buttons.wasPressed(0)) {
+        if (imgMode) { imgMode = false; return; }
         if (viewMode) viewMode = false;
         else activateSelected();
     }
+    if (imgMode) return;
     var bDown = buttons.isPressed(1);
     if (bDown && !prevB) {
         bDownAt = m5stack.millis();
@@ -213,6 +256,7 @@ function drawViewer() {
 
 function loop() {
     handleInput();
+    if (imgMode) return;
     display.clear(0x0000);
     display.setTextSize(1);
     if (viewMode) drawViewer();

@@ -1,39 +1,108 @@
-// main.js - M5OS launcher / menu (the boot app)
+// main.js - M5OS Storage Folder Launcher (the boot app)
 //
-// How it works:
-//  - The shell registers itself with the real C setLoop(), then overrides
-//    the m5stack.setLoop property. Apps launched below register their loop
-//    with the override, so the shell keeps control of the C loop and
-//    delegates to the running app.
-//  - m5stack.runApp("name.js") evaluates /storage/apps/<name>.js.
-//  - Inside an app: hold B for 1 second to return to this menu.
-//  - If an app throws, we log it and return to the menu.
+// Reads folders and .js apps dynamically from /storage/apps/:
+//   - Any directory under /storage/apps/<dir>/ becomes a folder on the menu.
+//   - Any loose .js file directly under /storage/apps/ appears in "other".
+//   - Inside an app: hold B for 1 second to return to the active folder.
+//   - Controls: A = Open / Run   B = Up   C = Down
 
-var apps = ["battery", "calendar", "volume", "gui", "netclock",
-            "rgbtest", "progress", "weather", "webshow", "wavrec",
-            "displaybench", "starfield", "plasma", "rain", "orbit",
-            "pendulum", "life", "balls", "fire", "fractal",
-            "neopixel", "imu", "mag", "audio", "wifiscan",
-            "httpget", "wifi", "ble", "sd", "i2c", "spi",
-            "ball", "wave", "triangle"];
-var PAGE_SIZE = 5;   // menu rows per page (screen fits 5)
-var selected = 0;
-var runningApp = null;   // name of the app being run (null = menu mode)
-var appLoop = null;      // loop function registered by the running app
-var holdStart = -1;      // millis() when B was first pressed inside an app
+var PALETTE = [0x07E0, 0x07FF, 0xFFE0, 0xFD20, 0xF81F, 0xFFFF];
+var ROWS = 6;
+var folders = [];        // [{ name, color, items: [{ label, target }] }]
+var openFolder = -1;     // -1 = home folder view, >= 0 = inside folders[openFolder]
+var folderSel = 0;
+var folderScroll = 0;
+var itemSel = 0;
+var itemScroll = 0;
+
+var runningApp = null;
+var appLoop = null;
+var holdStart = -1;
 var lastError = "";
-var suppressB = false;   // after exiting an app via B-hold, ignore B until released
+var suppressB = false;
+
+function stripJs(name) {
+    return name.slice(-3).toLowerCase() === ".js" ? name.slice(0, -3) : name;
+}
+
+function sortByName(a, b) {
+    var an = a.toLowerCase(), bn = b.toLowerCase();
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+function scanFolders() {
+    var diskEnts = fs.list("apps") || [];
+    var subdirs = [];
+    var rootJs = [];
+
+    for (var i = 0; i < diskEnts.length; i++) {
+        var e = diskEnts[i];
+        if (e.name.charAt(0) === ".") continue;
+        if (e.dir) {
+            subdirs.push(e.name);
+        } else if (e.name.length > 3 && e.name.slice(-3).toLowerCase() === ".js") {
+            rootJs.push(e.name);
+        }
+    }
+
+    subdirs.sort(sortByName);
+    rootJs.sort(sortByName);
+
+    var built = [];
+    for (var d = 0; d < subdirs.length; d++) {
+        var sname = subdirs[d];
+        var subEnts = fs.list("apps/" + sname) || [];
+        var subFiles = [];
+        for (var j = 0; j < subEnts.length; j++) {
+            var se = subEnts[j];
+            if (!se.dir && se.name.length > 3 && se.name.slice(-3).toLowerCase() === ".js") {
+                subFiles.push(se.name);
+            }
+        }
+        subFiles.sort(sortByName);
+        var items = [];
+        for (var k = 0; k < subFiles.length; k++) {
+            items.push({ label: subFiles[k], target: sname + "/" + subFiles[k] });
+        }
+        built.push({
+            name: sname,
+            color: PALETTE[built.length % PALETTE.length],
+            items: items
+        });
+    }
+
+    if (rootJs.length > 0) {
+        var rootItems = [];
+        for (var r = 0; r < rootJs.length; r++) {
+            rootItems.push({ label: rootJs[r], target: rootJs[r] });
+        }
+        built.push({
+            name: subdirs.length ? "other" : "apps",
+            color: PALETTE[built.length % PALETTE.length],
+            items: rootItems
+        });
+    }
+
+    folders = built;
+    if (folderSel >= folders.length) folderSel = Math.max(0, folders.length - 1);
+    if (openFolder >= folders.length) openFolder = -1;
+}
+
+function folderViewItems() {
+    if (openFolder < 0 || openFolder >= folders.length) return [];
+    return [{ label: ".. (Back to Folders)", back: true }].concat(folders[openFolder].items);
+}
 
 function backToMenu() {
     runningApp = null;
     appLoop = null;
     holdStart = -1;
-    suppressB = true;    // B is still held from the exit; don't let it act as a menu press
+    suppressB = true;
+    scanFolders();
 }
 
 function shellLoop() {
     if (runningApp && appLoop) {
-        // App mode: hold B for 1 second -> back to menu
         if (buttons.isPressed(1)) {
             if (holdStart < 0) holdStart = m5stack.millis();
             else if (m5stack.millis() - holdStart >= 1000) {
@@ -51,57 +120,100 @@ function shellLoop() {
             backToMenu();
         }
     } else {
-        // Menu mode
         drawMenu();
         handleMenuButtons();
     }
 }
 
-// 1) Register the shell with the real C binding...
 m5stack.setLoop(shellLoop);
-// 2) ...then override the property so apps register with the shell instead.
 m5stack.setLoop = function (fn) {
     appLoop = fn;
 };
 
-function runApp(name) {
+function runApp(target) {
     lastError = "";
-    runningApp = name;
+    runningApp = target;
     appLoop = null;
-    var ok = m5stack.runApp(name + ".js");
+    var ok = m5stack.runApp(target.slice(-3).toLowerCase() === ".js" ? target : (target + ".js"));
     if (!ok || !appLoop) {
-        console.log("App failed to start:", name);
-        lastError = "Cannot run " + name;
+        console.log("App failed to start:", target);
+        lastError = "Cannot run " + target;
         runningApp = null;
     }
 }
 
+// Export shell helpers onto globalThis so Web IDE / REPL /api/eval can launch
+// and stop apps cleanly through the shell wrapper (preserves Hold-B menu exit).
+globalThis.m5osRunApp = runApp;
+globalThis.m5osBackToMenu = backToMenu;
+
+function moveCursor(sel, scroll, len, delta) {
+    if (len <= 0) return { sel: 0, scroll: 0 };
+    var ns = (sel + delta + len) % len;
+    var nsc = scroll;
+    if (ns < nsc) nsc = ns;
+    if (ns >= nsc + ROWS) nsc = ns - ROWS + 1;
+    return { sel: ns, scroll: nsc };
+}
+
 function handleMenuButtons() {
-    if (buttons.wasPressed(0)) {              // A - run selected app
-        console.log("Launching", apps[selected] + ".js");
-        runApp(apps[selected]);
-    }
+    var bPress = false;
     if (suppressB) {
-        // Just returned from an app by holding B: wait for B to be released
-        // before accepting it as a menu "up" press (otherwise the still-held
-        // B registers as a phantom press and jumps the selection).
         if (!buttons.isPressed(1)) suppressB = false;
-    } else if (buttons.wasPressed(1)) {       // B - up
-        selected--;
-        if (selected < 0) selected = apps.length - 1;
+    } else {
+        bPress = buttons.wasPressed(1);
     }
-    if (buttons.wasPressed(2)) {              // C - down
-        selected++;
-        if (selected >= apps.length) selected = 0;
+    var aPress = buttons.wasPressed(0);
+    var cPress = buttons.wasPressed(2);
+
+    if (openFolder < 0) {
+        if (aPress && folders.length > 0) {
+            openFolder = folderSel;
+            itemSel = folders[openFolder].items.length > 0 ? 1 : 0;
+            itemScroll = 0;
+        } else if (bPress) {
+            var r1 = moveCursor(folderSel, folderScroll, folders.length, -1);
+            folderSel = r1.sel; folderScroll = r1.scroll;
+        } else if (cPress) {
+            var r2 = moveCursor(folderSel, folderScroll, folders.length, 1);
+            folderSel = r2.sel; folderScroll = r2.scroll;
+        }
+    } else {
+        var items = folderViewItems();
+        if (aPress && items.length > 0) {
+            var it = items[itemSel];
+            if (it.back) {
+                openFolder = -1;
+            } else {
+                console.log("Launching", it.target);
+                runApp(it.target);
+            }
+        } else if (bPress) {
+            var r3 = moveCursor(itemSel, itemScroll, items.length, -1);
+            itemSel = r3.sel; itemScroll = r3.scroll;
+        } else if (cPress) {
+            var r4 = moveCursor(itemSel, itemScroll, items.length, 1);
+            itemSel = r4.sel; itemScroll = r4.scroll;
+        }
     }
 }
 
 function drawBorder() {
-    var c = 0x07FF; // cyan
+    var c = 0x07FF;
     display.fillRect(0, 0, display.width, 2, c);
     display.fillRect(0, display.height - 2, display.width, 2, c);
     display.fillRect(0, 0, 2, display.height, c);
     display.fillRect(display.width - 2, 0, 2, display.height, c);
+}
+
+function drawFolderIcon(x, y, col) {
+    display.fillRect(x, y + 2, 7, 2, col);
+    display.fillRect(x, y + 4, 15, 9, col);
+}
+
+function clipText(s, maxChars) {
+    if (s.length <= maxChars) return s;
+    return s.substring(0, maxChars - 2) + "..";
 }
 
 function drawMenu() {
@@ -109,29 +221,60 @@ function drawMenu() {
     display.setTextSize(1);
     drawBorder();
 
-    var pages = Math.ceil(apps.length / PAGE_SIZE);
-    var page = Math.floor(selected / PAGE_SIZE);
-
     var clockStr = menuClock();
-    display.setText(10, 10, "M5OS - App Launcher [" + (page + 1) + "/" + pages + "]", 0x07FF);
-    display.setText(display.width - 10 - clockStr.length * 5, 10, clockStr, 0xFFE0);
-    display.drawLine(6, 28, display.width - 7, 28, 0x07FF);
+    var title = (openFolder < 0)
+        ? "M5OS - /storage/apps"
+        : ("M5OS / " + folders[openFolder].name);
+    display.setText(10, 9, clipText(title, 38), 0x07FF);
+    display.setText(display.width - 10 - clockStr.length * 5, 9, clockStr, 0xFFE0);
+    display.drawLine(6, 23, display.width - 7, 23, 0x07FF);
 
-    var first = page * PAGE_SIZE;
-    var last = Math.min(first + PAGE_SIZE, apps.length);
-    for (var i = first; i < last; i++) {
-        var yy = 40 + (i - first) * 28;
-        if (i === selected) {
-            display.fillRect(16, yy - 4, 230, 22, 0x07E0);
-            display.setText(26, yy, (i + 1) + ". " + apps[i] + ".js", 0x0000);
-        } else {
-            display.setText(26, yy, (i + 1) + ". " + apps[i] + ".js", 0x07FF);
+    if (folders.length === 0) {
+        display.setText(14, 90, "No apps found in /storage/apps", 0xFFE0);
+    } else if (openFolder < 0) {
+        var fend = Math.min(folderScroll + ROWS, folders.length);
+        for (var i = folderScroll; i < fend; i++) {
+            var f = folders[i];
+            var yy = 32 + (i - folderScroll) * 24;
+            var isSel = (i === folderSel);
+            if (isSel) display.fillRect(10, yy - 3, 300, 19, 0x07E0);
+
+            drawFolderIcon(16, yy - 1, isSel ? 0x0000 : f.color);
+            display.setText(38, yy + 2, f.name + "/", isSel ? 0x0000 : 0xFFFF);
+            var cnt = f.items.length + (f.items.length === 1 ? " app" : " apps");
+            display.setText(display.width - 16 - cnt.length * 5, yy + 2, cnt, isSel ? 0x0000 : 0x7BEF);
         }
+
+        if (!lastError) {
+            var preview = [];
+            var fit = folders[folderSel].items;
+            for (var p = 0; p < fit.length && p < 5; p++) {
+                preview.push(stripJs(fit[p].label));
+            }
+            var pstr = fit.length ? (preview.join(", ") + (fit.length > 5 ? ", ..." : "")) : "(empty folder)";
+            display.setText(12, 180, clipText("-> " + pstr, 58), 0x7BEF);
+        }
+    } else {
+        var items = folderViewItems();
+        var iend = Math.min(itemScroll + ROWS, items.length);
+        for (var j = itemScroll; j < iend; j++) {
+            var it = items[j];
+            var y2 = 32 + (j - itemScroll) * 24;
+            var selRow = (j === itemSel);
+            if (selRow) display.fillRect(10, y2 - 3, 300, 19, 0x07E0);
+
+            var col = selRow ? 0x0000 : (it.back ? 0xFFE0 : 0x07FF);
+            var text = it.back ? it.label : (j + ". " + it.label);
+            display.setText(16, y2 + 2, clipText(text, 54), col);
+        }
+        var pg = (itemSel + 1) + "/" + items.length;
+        display.setText(display.width - 12 - pg.length * 5, 180, pg, 0x7BEF);
     }
 
-    if (lastError) display.setText(12, 180, lastError, 0xF800);
+    if (lastError) display.setText(12, 180, clipText(lastError, 58), 0xF800);
 
-    display.setText(12, 198, "A:Run  B:Up  C:Down", 0xFFE0);
+    display.drawLine(6, 192, display.width - 7, 192, 0x2104);
+    display.setText(12, 199, openFolder < 0 ? "A:Open  B:Up  C:Down" : "A:Run/Back  B:Up  C:Down", 0xFFE0);
     var ip = wifi.ip();
     var ipText = ip
         ? ("IP: " + ip + " | m5fire.local | AP: 192.168.4.1")
@@ -142,8 +285,6 @@ function drawMenu() {
 
 function p2(v) { return v < 10 ? "0" + v : "" + v; }
 
-// Live date + clock for the menu header. The Fire has no RTC battery, so an
-// unsynced clock reads 1970 — show dashes until time is sane (> 2020).
 function menuClock() {
     var n = time.now();
     if (n.y < 2020) return "----/--/-- --:--:--";
@@ -151,11 +292,10 @@ function menuClock() {
            p2(n.h) + ":" + p2(n.mi) + ":" + p2(n.s);
 }
 
-console.log("M5OS menu booting...");
+scanFolders();
+console.log("M5OS menu booting...", folders.length, "folders");
 console.log("Display:", display.width, "x", display.height);
 
-// Kiosk mode: settings.bootApp auto-launches an app at boot ("" = menu).
-// If the app fails to start, runApp leaves us in the menu — safe.
 var _bootApp = settings.get("bootApp");
 if (typeof _bootApp === "string" && _bootApp.length) {
     console.log("bootApp:", _bootApp);

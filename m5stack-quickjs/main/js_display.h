@@ -21,7 +21,8 @@ void js_display_bus_release(void);
 void js_display_bus_reinit(void);
 bool js_display_bus_is_active(void);
 
-/* Get framebuffer dimensions (set by hw_init) */
+/* Get framebuffer pointer and dimensions (set by hw_init) */
+uint16_t *js_display_framebuffer(void);
 int  js_display_width(void);
 int  js_display_height(void);
 

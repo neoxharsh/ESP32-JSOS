@@ -33,7 +33,9 @@
 
 static const char *TAG = "js-net";
 
-#define BODY_CAP 16384          /* max response body bytes */
+#define BODY_CAP 16384          /* default max body for net.get/post */
+#define BYTES_CAP_DEF (512 * 1024)
+#define BYTES_CAP_MAX (1024 * 1024)
 #define TIMEOUT_DEF 5000
 #define TIMEOUT_MAX 20000       /* keep under the 45 s freeze watchdog */
 
@@ -92,32 +94,84 @@ typedef struct {
     char *buf;
     int   len;
     int   cap;
+    int   max_cap;
+    bool  growable;
+    bool  truncated;
+    FILE *fp;
 } http_buf_t;
 
 static esp_err_t http_ev_cb(esp_http_client_event_t *evt)
 {
     http_buf_t *hb = (http_buf_t *)evt->user_data;
-    if (!hb || !hb->buf) return ESP_OK;
+    if (!hb) return ESP_OK;
 
     if (evt->event_id == HTTP_EVENT_REDIRECT) {
         hb->len = 0;
-        hb->buf[0] = '\0';
-    } else if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
-        int avail = hb->cap - hb->len;
-        if (avail > 0) {
-            int n = evt->data_len < avail ? evt->data_len : avail;
-            memcpy(hb->buf + hb->len, evt->data, (size_t)n);
-            hb->len += n;
-            hb->buf[hb->len] = '\0';
+        hb->truncated = false;
+        if (hb->fp) {
+            fseek(hb->fp, 0, SEEK_SET);
+            ftruncate(fileno(hb->fp), 0);
+        } else if (hb->buf) {
+            hb->buf[0] = '\0';
         }
+    } else if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
+        if (hb->truncated) return ESP_OK;
+        if (hb->fp) {
+            if (hb->len + evt->data_len > hb->max_cap) {
+                hb->truncated = true;
+                return ESP_FAIL;
+            }
+            if (fwrite(evt->data, 1, (size_t)evt->data_len, hb->fp) != (size_t)evt->data_len) {
+                hb->truncated = true;
+                return ESP_FAIL;
+            }
+            hb->len += evt->data_len;
+            return ESP_OK;
+        }
+        if (!hb->buf) return ESP_OK;
+        int need = hb->len + evt->data_len + 1;
+        if (need > hb->cap) {
+            if (!hb->growable || need > hb->max_cap + 1) {
+                if (hb->growable) {
+                    hb->truncated = true;
+                    return ESP_FAIL;
+                }
+                int avail = hb->cap - hb->len;
+                if (avail > 0) {
+                    memcpy(hb->buf + hb->len, evt->data, (size_t)avail);
+                    hb->len += avail;
+                    hb->buf[hb->len] = '\0';
+                }
+                return ESP_OK;
+            }
+            int new_cap = hb->cap ? hb->cap : 16384;
+            while (new_cap < need) {
+                if (new_cap >= hb->max_cap + 1) { new_cap = hb->max_cap + 1; break; }
+                new_cap *= 2;
+            }
+            if (new_cap > hb->max_cap + 1) new_cap = hb->max_cap + 1;
+            char *nb = heap_caps_realloc(hb->buf, (size_t)new_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!nb) nb = heap_caps_realloc(hb->buf, (size_t)new_cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (!nb) {
+                hb->truncated = true;
+                return ESP_FAIL;
+            }
+            hb->buf = nb;
+            hb->cap = new_cap - 1;
+        }
+        memcpy(hb->buf + hb->len, evt->data, (size_t)evt->data_len);
+        hb->len += evt->data_len;
+        hb->buf[hb->len] = '\0';
     }
     return ESP_OK;
 }
 
-/* http_req(ctx, url, method|"GET", body, contentType, timeoutMs)
- * -> {ok, status, body, bytes, ms, error?} */
+typedef enum { REQ_TEXT = 0, REQ_BYTES = 1, REQ_FILE = 2 } req_mode_t;
+
+/* Shared HTTP/HTTPS request helper for text, binary ArrayBuffer, and file download. */
 static JSValue http_req(JSContext *ctx, const char *url, const char *method,
-                        const char *body, const char *contentType, int timeout_ms)
+                        const char *body, const char *contentType, int timeout_ms,
+                        req_mode_t mode, int max_bytes, const char *dest_path)
 {
     JSValue result = JS_NewObject(ctx);
     int64_t t0 = esp_timer_get_time();
@@ -129,23 +183,49 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     }
     if (timeout_ms < 200) timeout_ms = 200;
     if (timeout_ms > TIMEOUT_MAX) timeout_ms = TIMEOUT_MAX;
+    if (max_bytes <= 0) max_bytes = (mode == REQ_TEXT) ? BODY_CAP : BYTES_CAP_DEF;
+    if (max_bytes > BYTES_CAP_MAX) max_bytes = BYTES_CAP_MAX;
 
-    char *buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!buf) {
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "oom"));
-        return result;
+    http_buf_t hb = { 0 };
+    hb.max_cap = max_bytes;
+    char full_path[192] = {0};
+
+    if (mode == REQ_FILE) {
+        if (!dest_path || !dest_path[0]) {
+            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad path"));
+            return result;
+        }
+        if (dest_path[0] == '/') snprintf(full_path, sizeof(full_path), "%s", dest_path);
+        else                     snprintf(full_path, sizeof(full_path), "/storage/%s", dest_path);
+        hb.fp = fopen(full_path, "wb");
+        if (!hb.fp) {
+            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "cannot open file"));
+            return result;
+        }
+    } else {
+        int init_cap = (mode == REQ_BYTES) ? 16384 : BODY_CAP;
+        if (init_cap > max_bytes) init_cap = max_bytes;
+        hb.buf = heap_caps_malloc((size_t)init_cap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!hb.buf) hb.buf = heap_caps_malloc((size_t)init_cap + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!hb.buf) {
+            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "oom"));
+            return result;
+        }
+        hb.buf[0] = '\0';
+        hb.cap = init_cap;
+        hb.growable = (mode == REQ_BYTES);
     }
-    buf[0] = '\0';
-    http_buf_t hb = { .buf = buf, .len = 0, .cap = BODY_CAP };
 
     esp_http_client_config_t cfg = {
         .url = url,
         .timeout_ms = timeout_ms,
         .user_agent = "M5OS/1.1",
-        .buffer_size = 2048,
+        .buffer_size = 4096,
         .buffer_size_tx = 1024,
+        .max_redirection_count = 6,
         .keep_alive_enable = false,
         /* IDF 5.3 esp-tls requires an explicit verification method; attach
          * the full Mozilla CA bundle (mmap'd from flash rodata). */
@@ -156,7 +236,8 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
-        heap_caps_free(buf);
+        if (hb.fp) { fclose(hb.fp); unlink(full_path); }
+        if (hb.buf) heap_caps_free(hb.buf);
         JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
         JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "client init failed (OOM?)"));
         return result;
@@ -173,23 +254,33 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
 
     int64_t ms = (esp_timer_get_time() - t0) / 1000;
     esp_http_client_cleanup(client);
+    if (hb.fp) fclose(hb.fp);
 
     JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, (int)ms));
 
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "http_req %s failed: %s", url, esp_err_to_name(err));
-        heap_caps_free(buf);
+    if (err != ESP_OK || hb.truncated) {
+        ESP_LOGW(TAG, "http_req %s failed: %s%s", url, esp_err_to_name(err),
+                 hb.truncated ? " (too large/write err)" : "");
+        if (mode == REQ_FILE) unlink(full_path);
+        if (hb.buf) heap_caps_free(hb.buf);
         JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
         JS_SetPropertyStr(ctx, result, "error",
-                         JS_NewString(ctx, esp_err_to_name(err)));
+                         JS_NewString(ctx, hb.truncated ? "body exceeds maxBytes" : esp_err_to_name(err)));
         return result;
     }
 
     JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
     JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, status));
-    JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, buf, (size_t)hb.len));
     JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, hb.len));
-    heap_caps_free(buf);
+    if (mode == REQ_BYTES) {
+        JS_SetPropertyStr(ctx, result, "data",
+                         JS_NewArrayBufferCopy(ctx, (const uint8_t *)hb.buf, (size_t)hb.len));
+    } else if (mode == REQ_FILE) {
+        JS_SetPropertyStr(ctx, result, "path", JS_NewString(ctx, full_path));
+    } else {
+        JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, hb.buf, (size_t)hb.len));
+    }
+    if (hb.buf) heap_caps_free(hb.buf);
     return result;
 }
 
@@ -199,9 +290,44 @@ static JSValue js_net_get(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     const char *url = JS_ToCString(ctx, argv[0]);
     if (!url) return JS_EXCEPTION;
     int timeout_ms = TIMEOUT_DEF;
-    if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
-    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms);
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms, REQ_TEXT, BODY_CAP, NULL);
     JS_FreeCString(ctx, url);
+    return r;
+}
+
+/* net.getBytes(url, timeoutMs?, maxBytes?) -> {ok, status, data(ArrayBuffer), bytes, ms, error} */
+static JSValue js_net_get_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 1) return JS_ThrowTypeError(ctx, "net.getBytes(url, timeoutMs?, maxBytes?)");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    if (!url) return JS_EXCEPTION;
+    int timeout_ms = 12000;
+    int max_bytes = BYTES_CAP_DEF;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) JS_ToInt32(ctx, &max_bytes, argv[2]);
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms, REQ_BYTES, max_bytes, NULL);
+    JS_FreeCString(ctx, url);
+    return r;
+}
+
+/* net.download(url, path, timeoutMs?, maxBytes?) -> {ok, status, path, bytes, ms, error} */
+static JSValue js_net_download(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 2) return JS_ThrowTypeError(ctx, "net.download(url, path, timeoutMs?, maxBytes?)");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    const char *path = JS_ToCString(ctx, argv[1]);
+    if (!url || !path) {
+        JS_FreeCString(ctx, url); JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+    int timeout_ms = 15000;
+    int max_bytes = BYTES_CAP_DEF;
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) JS_ToInt32(ctx, &timeout_ms, argv[2]);
+    if (argc >= 4 && !JS_IsUndefined(argv[3])) JS_ToInt32(ctx, &max_bytes, argv[3]);
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms, REQ_FILE, max_bytes, path);
+    JS_FreeCString(ctx, url);
+    JS_FreeCString(ctx, path);
     return r;
 }
 
@@ -215,10 +341,11 @@ static JSValue js_net_post(JSContext *ctx, JSValueConst this_val, int argc, JSVa
         JS_FreeCString(ctx, url); JS_FreeCString(ctx, body);
         return JS_EXCEPTION;
     }
-    const char *ct = (argc >= 3) ? JS_ToCString(ctx, argv[2]) : NULL;
+    const char *ct = (argc >= 3 && !JS_IsUndefined(argv[2])) ? JS_ToCString(ctx, argv[2]) : NULL;
     int timeout_ms = TIMEOUT_DEF;
-    if (argc >= 4) JS_ToInt32(ctx, &timeout_ms, argv[3]);
-    JSValue r = http_req(ctx, url, "POST", body, ct ? ct : "application/octet-stream", timeout_ms);
+    if (argc >= 4 && !JS_IsUndefined(argv[3])) JS_ToInt32(ctx, &timeout_ms, argv[3]);
+    JSValue r = http_req(ctx, url, "POST", body, ct ? ct : "application/octet-stream",
+                         timeout_ms, REQ_TEXT, BODY_CAP, NULL);
     JS_FreeCString(ctx, ct);
     JS_FreeCString(ctx, url);
     JS_FreeCString(ctx, body);
@@ -232,9 +359,9 @@ static JSValue js_net_get_json(JSContext *ctx, JSValueConst this_val, int argc, 
     const char *url = JS_ToCString(ctx, argv[0]);
     if (!url) return JS_EXCEPTION;
     int timeout_ms = TIMEOUT_DEF;
-    if (argc >= 2) JS_ToInt32(ctx, &timeout_ms, argv[1]);
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) JS_ToInt32(ctx, &timeout_ms, argv[1]);
 
-    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms);
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms, REQ_TEXT, BODY_CAP, NULL);
     JS_FreeCString(ctx, url);
 
     JSValue out = JS_NewObject(ctx);
@@ -323,10 +450,12 @@ void js_net_init(JSContext *ctx)
     JSValue obj = JS_NewObject(ctx);
 
     static const JSCFunctionListEntry funcs[] = {
-        JS_CFUNC_DEF("get",     2, js_net_get),
-        JS_CFUNC_DEF("post",    4, js_net_post),
-        JS_CFUNC_DEF("getJSON", 2, js_net_get_json),
-        JS_CFUNC_DEF("tcping",  3, js_net_tcping),
+        JS_CFUNC_DEF("get",      2, js_net_get),
+        JS_CFUNC_DEF("getBytes", 3, js_net_get_bytes),
+        JS_CFUNC_DEF("download", 4, js_net_download),
+        JS_CFUNC_DEF("post",     4, js_net_post),
+        JS_CFUNC_DEF("getJSON",  2, js_net_get_json),
+        JS_CFUNC_DEF("tcping",   3, js_net_tcping),
     };
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 
