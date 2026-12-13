@@ -1,12 +1,9 @@
 /*
  * M5Stack QuickJS OS — network client helpers (see js_net.h)
  *
- * Rebuilt Dec 12 on esp_http_client: adds HTTPS (mbedTLS) so JSON APIs
- * like Open-Meteo are reachable, plus POST and a getJSON convenience.
+ * Rebuilt Dec 12 on esp_http_client: adds HTTPS (mbedTLS + Mozilla CA bundle)
+ * so JSON APIs like Open-Meteo are reachable, plus POST and getJSON.
  * net.get()'s result shape is unchanged for existing apps.
- *
- * Note: server certificates are NOT verified (no CA bundle on this build) —
- * fine for public JSON APIs on a hobby device; don't send secrets over it.
  */
 
 #include <string.h>
@@ -23,6 +20,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
@@ -90,6 +88,32 @@ static int connect_timed(int sock, const struct sockaddr_in *sa, int timeout_ms)
 /* Core request (http + https)                                         */
 /* ------------------------------------------------------------------ */
 
+typedef struct {
+    char *buf;
+    int   len;
+    int   cap;
+} http_buf_t;
+
+static esp_err_t http_ev_cb(esp_http_client_event_t *evt)
+{
+    http_buf_t *hb = (http_buf_t *)evt->user_data;
+    if (!hb || !hb->buf) return ESP_OK;
+
+    if (evt->event_id == HTTP_EVENT_REDIRECT) {
+        hb->len = 0;
+        hb->buf[0] = '\0';
+    } else if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
+        int avail = hb->cap - hb->len;
+        if (avail > 0) {
+            int n = evt->data_len < avail ? evt->data_len : avail;
+            memcpy(hb->buf + hb->len, evt->data, (size_t)n);
+            hb->len += n;
+            hb->buf[hb->len] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
 /* http_req(ctx, url, method|"GET", body, contentType, timeoutMs)
  * -> {ok, status, body, bytes, ms, error?} */
 static JSValue http_req(JSContext *ctx, const char *url, const char *method,
@@ -106,6 +130,16 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     if (timeout_ms < 200) timeout_ms = 200;
     if (timeout_ms > TIMEOUT_MAX) timeout_ms = TIMEOUT_MAX;
 
+    char *buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buf) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "oom"));
+        return result;
+    }
+    buf[0] = '\0';
+    http_buf_t hb = { .buf = buf, .len = 0, .cap = BODY_CAP };
+
     esp_http_client_config_t cfg = {
         .url = url,
         .timeout_ms = timeout_ms,
@@ -113,10 +147,16 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
         .buffer_size = 2048,
         .buffer_size_tx = 1024,
         .keep_alive_enable = false,
-        .cert_pem = NULL,           /* no CA verification (see header note) */
+        /* IDF 5.3 esp-tls requires an explicit verification method; attach
+         * the full Mozilla CA bundle (mmap'd from flash rodata). */
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = NULL,
+        .event_handler = http_ev_cb,
+        .user_data = &hb,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
+        heap_caps_free(buf);
         JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
         JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "client init failed (OOM?)"));
         return result;
@@ -131,26 +171,14 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
 
-    /* Read the body (cap BODY_CAP). */
-    char *buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = heap_caps_malloc(BODY_CAP + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-
-    int total = 0;
-    if (buf && err == ESP_OK) {
-        int r;
-        while (total < BODY_CAP && (r = esp_http_client_read(client, buf + total, BODY_CAP - total)) > 0) {
-            total += r;
-        }
-        buf[total] = 0;
-    }
-
     int64_t ms = (esp_timer_get_time() - t0) / 1000;
     esp_http_client_cleanup(client);
 
     JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, (int)ms));
 
     if (err != ESP_OK) {
-        if (buf) heap_caps_free(buf);
+        ESP_LOGW(TAG, "http_req %s failed: %s", url, esp_err_to_name(err));
+        heap_caps_free(buf);
         JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
         JS_SetPropertyStr(ctx, result, "error",
                          JS_NewString(ctx, esp_err_to_name(err)));
@@ -159,14 +187,9 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
 
     JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
     JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, status));
-    if (buf) {
-        JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, buf, (size_t)total));
-        JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, total));
-        heap_caps_free(buf);
-    } else {
-        JS_SetPropertyStr(ctx, result, "body", JS_NewString(ctx, ""));
-        JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, 0));
-    }
+    JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, buf, (size_t)hb.len));
+    JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, hb.len));
+    heap_caps_free(buf);
     return result;
 }
 
@@ -219,14 +242,16 @@ static JSValue js_net_get_json(JSContext *ctx, JSValueConst this_val, int argc, 
     bool ok = (JS_ToBool(ctx, okv) == 1);
     JS_FreeValue(ctx, okv);
     JS_SetPropertyStr(ctx, out, "ok", ok ? JS_TRUE : JS_FALSE);
-    JS_SetPropertyStr(ctx, out, "status", JS_DupValue(ctx, JS_GetPropertyStr(ctx, r, "status")));
-    JS_SetPropertyStr(ctx, out, "ms", JS_DupValue(ctx, JS_GetPropertyStr(ctx, r, "ms")));
+    JS_SetPropertyStr(ctx, out, "status", JS_GetPropertyStr(ctx, r, "status"));
+    JS_SetPropertyStr(ctx, out, "ms", JS_GetPropertyStr(ctx, r, "ms"));
 
     JSValue data = JS_NULL;
     if (ok) {
         JSValue errv = JS_GetPropertyStr(ctx, r, "error");
         if (!JS_IsUndefined(errv) && !JS_IsNull(errv)) {
-            JS_SetPropertyStr(ctx, out, "error", JS_DupValue(ctx, errv));
+            JS_SetPropertyStr(ctx, out, "error", errv);
+        } else {
+            JS_FreeValue(ctx, errv);
         }
         JSValue bodyv = JS_GetPropertyStr(ctx, r, "body");
         JSValue glo = JS_GetGlobalObject(ctx);
@@ -244,11 +269,9 @@ static JSValue js_net_get_json(JSContext *ctx, JSValueConst this_val, int argc, 
             JS_SetPropertyStr(ctx, out, "error", JS_NewString(ctx, "no JSON.parse"));
         }
         JS_FreeValue(ctx, parse); JS_FreeValue(ctx, json); JS_FreeValue(ctx, glo);
-        JS_FreeValue(ctx, bodyv); JS_FreeValue(ctx, errv);
+        JS_FreeValue(ctx, bodyv);
     } else {
-        JSValue errv = JS_GetPropertyStr(ctx, r, "error");
-        JS_SetPropertyStr(ctx, out, "error", JS_DupValue(ctx, errv));
-        JS_FreeValue(ctx, errv);
+        JS_SetPropertyStr(ctx, out, "error", JS_GetPropertyStr(ctx, r, "error"));
     }
     JS_SetPropertyStr(ctx, out, "data", data);
     JS_FreeValue(ctx, r);

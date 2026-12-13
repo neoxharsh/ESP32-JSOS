@@ -19,6 +19,7 @@
  *                           (NEVER blocks — drop the frame instead)
  *   neopixel.count() / neopixel.brightness(0..255)
  *   neopixel.colorOrder("GRB"|"BGR"|"BRG"|...) -> current order or true
+ *   neopixel.progress(pct, r?, g?, b?, bgR?, bgG?, bgB?) -> bool
  */
 
 #include <string.h>
@@ -54,6 +55,11 @@ static int s_num = 0;
 static int s_brightness = 255;
 static SemaphoreHandle_t s_buf_lock = NULL;   /* JS loop <-> httpd task */
 
+/* Default Fire bar geometry for lazy-init callers (progress / web setter). */
+#define FIRE_NP_GPIO   15
+#define FIRE_NP_NUM    10
+#define FIRE_NP_BRIGHT 140
+
 /* Wire color order (default "GRB" for M5Stack Fire SK6812 bar; override via neopixel.colorOrder(...)). */
 static char s_order[4] = "GRB";
 
@@ -68,6 +74,19 @@ static void np_put(uint8_t dst[3], int r, int g, int b)
                  (c == 'G') ? (uint8_t)np_apply(g) :
                               (uint8_t)np_apply(b);
     }
+}
+
+/* Transmit s_buf non-blocking. Caller holds s_buf_lock. */
+static esp_err_t np_transmit_locked(void)
+{
+    rmt_transmit_config_t tcfg = {
+        .loop_count = 0,
+        .flags = {
+            .eot_level = 0,
+            .queue_nonblocking = 1,   /* never block the caller */
+        },
+    };
+    return rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg);
 }
 
 /* ------------------------------------------------------------------ */
@@ -278,6 +297,8 @@ static JSValue js_np_setup(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 
 static int np_apply(int v)
 {
+    if (v <= 0) return 0;
+    if (v > 255) v = 255;
     int out = (v * s_brightness) / 255;
     return out > 255 ? 255 : out;
 }
@@ -330,15 +351,8 @@ static JSValue js_np_clear(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 static JSValue js_np_show(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     if (!s_buf || !s_chan || !s_encoder) return JS_FALSE;
-    rmt_transmit_config_t tcfg = {
-        .loop_count = 0,
-        .flags = {
-            .eot_level = 0,
-            .queue_nonblocking = 1,   /* never block the JS loop */
-        },
-    };
     if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
-    esp_err_t err = rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg);
+    esp_err_t err = np_transmit_locked();
     if (s_buf_lock) xSemaphoreGive(s_buf_lock);
     if (err == ESP_ERR_NOT_FINISHED || err == ESP_ERR_INVALID_STATE) {
         return JS_FALSE;    /* busy — drop this frame */
@@ -397,6 +411,75 @@ static JSValue js_np_color_order(JSContext *ctx, JSValueConst this_val, int argc
     return ok ? JS_TRUE : JS_ThrowTypeError(ctx, "colorOrder: need a permutation of R,G,B (e.g. \"GRB\")");
 }
 
+static int clamp_u8(int v)
+{
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+/* neopixel.progress(pct, r?, g?, b?, bgR?, bgG?, bgB?) -> bool
+ * Renders a 0..100% progress bar with sub-pixel edge smoothing across the
+ * strip and transmits immediately (lazy-inits the Fire bar if needed). */
+static JSValue js_np_progress(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    double pct = 0.0;
+    if (argc < 1 || JS_ToFloat64(ctx, &pct, argv[0])) {
+        return JS_ThrowTypeError(ctx, "neopixel.progress(pct, r?, g?, b?, bgR?, bgG?, bgB?)");
+    }
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+
+    int32_t fg_r = 0, fg_g = 200, fg_b = 120;
+    int32_t bg_r = 0, bg_g = 0, bg_b = 0;
+    if (argc >= 4) {
+        if (JS_ToInt32(ctx, &fg_r, argv[1]) || JS_ToInt32(ctx, &fg_g, argv[2]) ||
+            JS_ToInt32(ctx, &fg_b, argv[3])) {
+            return JS_ThrowTypeError(ctx, "neopixel.progress: invalid fg rgb");
+        }
+        fg_r = clamp_u8(fg_r); fg_g = clamp_u8(fg_g); fg_b = clamp_u8(fg_b);
+    }
+    if (argc >= 7) {
+        if (JS_ToInt32(ctx, &bg_r, argv[4]) || JS_ToInt32(ctx, &bg_g, argv[5]) ||
+            JS_ToInt32(ctx, &bg_b, argv[6])) {
+            return JS_ThrowTypeError(ctx, "neopixel.progress: invalid bg rgb");
+        }
+        bg_r = clamp_u8(bg_r); bg_g = clamp_u8(bg_g); bg_b = clamp_u8(bg_b);
+    }
+
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    if (!s_buf) {
+        if (!np_hw_init(FIRE_NP_GPIO, FIRE_NP_NUM, FIRE_NP_BRIGHT, 0)) {
+            if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+            return JS_FALSE;
+        }
+    }
+
+    double lit = (pct / 100.0) * (double)s_num;
+    for (int i = 0; i < s_num; i++) {
+        double frac = lit - (double)i;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+        int r = (int)((double)bg_r + ((double)fg_r - (double)bg_r) * frac + 0.5);
+        int g = (int)((double)bg_g + ((double)fg_g - (double)bg_g) * frac + 0.5);
+        int b = (int)((double)bg_b + ((double)fg_b - (double)bg_b) * frac + 0.5);
+        uint8_t wire[3];
+        np_put(wire, r, g, b);
+        s_buf[i * 3 + 0] = wire[0];
+        s_buf[i * 3 + 1] = wire[1];
+        s_buf[i * 3 + 2] = wire[2];
+    }
+
+    esp_err_t err = np_transmit_locked();
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+    if (err == ESP_ERR_NOT_FINISHED || err == ESP_ERR_INVALID_STATE) {
+        return JS_FALSE;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "progress transmit: %s", esp_err_to_name(err));
+        return JS_FALSE;
+    }
+    return JS_TRUE;
+}
+
 void js_neopixel_init(JSContext *ctx)
 {
     JSValue obj = JS_NewObject(ctx);
@@ -411,6 +494,7 @@ void js_neopixel_init(JSContext *ctx)
         JS_CFUNC_DEF("count",      0, js_np_count),
         JS_CFUNC_DEF("brightness", 1, js_np_brightness),
         JS_CFUNC_DEF("colorOrder", 1, js_np_color_order),
+        JS_CFUNC_DEF("progress",   7, js_np_progress),
     };
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 
@@ -421,17 +505,13 @@ void js_neopixel_init(JSContext *ctx)
 /* Web UI control (httpd task — mutex-protected)                       */
 /* ------------------------------------------------------------------ */
 
-#define WEB_GPIO 15
-#define WEB_NUM  10
-#define WEB_BRIGHT 140
-
 bool js_np_web_set(int r, int g, int b)
 {
     if (!s_buf_lock) return false;   /* QuickJS not up yet */
     xSemaphoreTake(s_buf_lock, portMAX_DELAY);
     if (!s_buf) {
         /* Lazy-init the Fire bar so web control works before any app runs. */
-        if (!np_hw_init(WEB_GPIO, WEB_NUM, WEB_BRIGHT, 0)) {
+        if (!np_hw_init(FIRE_NP_GPIO, FIRE_NP_NUM, FIRE_NP_BRIGHT, 0)) {
             xSemaphoreGive(s_buf_lock);
             return false;
         }
@@ -443,11 +523,7 @@ bool js_np_web_set(int r, int g, int b)
         s_buf[i * 3 + 1] = wire[1];
         s_buf[i * 3 + 2] = wire[2];
     }
-    rmt_transmit_config_t tcfg = {
-        .loop_count = 0,
-        .flags = { .eot_level = 0, .queue_nonblocking = 1 },
-    };
-    esp_err_t err = rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg);
+    esp_err_t err = np_transmit_locked();
     xSemaphoreGive(s_buf_lock);
     return (err == ESP_OK);
 }
@@ -459,11 +535,7 @@ bool js_np_web_off(void)
     bool ok = false;
     if (s_buf && s_chan && s_encoder) {
         memset(s_buf, 0, (size_t)s_num * 3);
-        rmt_transmit_config_t tcfg = {
-            .loop_count = 0,
-            .flags = { .eot_level = 0, .queue_nonblocking = 1 },
-        };
-        ok = (rmt_transmit(s_chan, s_encoder, s_buf, (size_t)s_num * 3, &tcfg) == ESP_OK);
+        ok = (np_transmit_locked() == ESP_OK);
     }
     xSemaphoreGive(s_buf_lock);
     return ok;

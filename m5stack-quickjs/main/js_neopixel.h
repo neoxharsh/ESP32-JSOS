@@ -10,9 +10,12 @@
  *   neopixel.clear()
  *   neopixel.show()          push the buffer to the strip(s)
  *   neopixel.brightness(v)   0..255 master brightness (affects set/fill)
+ *   neopixel.colorOrder(s?)  get or set wire byte order (default "GRB")
+ *   neopixel.progress(pct, r?, g?, b?, bgR?, bgG?, bgB?)
+ *                            show 0..100% progress bar (lazy-inits Fire bar)
  *
- * Timing: WS2812B/SK6812 at 100 ns RMT resolution — T0H=400ns/T0L=800ns,
- * T1H=800ns/T1L=400ns, GRB byte order, MSB first.
+ * Timing: WS2812B/SK6812 at 100 ns RMT resolution — T0H=300ns/T0L=900ns,
+ * T1H=900ns/T1L=300ns, GRB byte order by default, MSB first.
  */
 
 #ifndef JS_NEOPIXEL_H

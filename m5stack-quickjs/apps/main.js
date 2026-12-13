@@ -10,7 +10,7 @@
 //  - If an app throws, we log it and return to the menu.
 
 var apps = ["battery", "calendar", "volume", "gui", "netclock",
-            "rgbtest", "weather", "webshow", "wavrec",
+            "rgbtest", "progress", "weather", "webshow", "wavrec",
             "displaybench", "starfield", "plasma", "rain", "orbit",
             "pendulum", "life", "balls", "fire", "fractal",
             "neopixel", "imu", "mag", "audio", "wifiscan",
@@ -106,12 +106,13 @@ function drawBorder() {
 
 function drawMenu() {
     display.clear(0x0000);
+    display.setTextSize(1);
     drawBorder();
 
     var pages = Math.ceil(apps.length / PAGE_SIZE);
     var page = Math.floor(selected / PAGE_SIZE);
 
-    display.setText(12, 10, "M5OS - App Launcher [" + (page + 1) + "/" + pages + "]", 0x07FF);
+    display.setText(10, 10, "M5OS - App Launcher [" + (page + 1) + "/" + pages + "]", 0x07FF);
     display.setText(230, 10, menuClock(), 0xFFE0);   // live HH:MM:SS
     display.drawLine(6, 28, display.width - 7, 28, 0x07FF);
 
