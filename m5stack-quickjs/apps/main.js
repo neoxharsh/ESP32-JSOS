@@ -14,7 +14,7 @@ var apps = ["battery", "calendar", "volume", "gui", "netclock",
             "displaybench", "starfield", "plasma", "rain", "orbit",
             "pendulum", "life", "balls", "fire", "fractal",
             "neopixel", "imu", "mag", "audio", "wifiscan",
-            "httpget", "wifi", "ble", "i2c", "spi",
+            "httpget", "wifi", "ble", "sd", "i2c", "spi",
             "ball", "wave", "triangle"];
 var PAGE_SIZE = 5;   // menu rows per page (screen fits 5)
 var selected = 0;

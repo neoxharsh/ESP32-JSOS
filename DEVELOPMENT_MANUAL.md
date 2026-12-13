@@ -132,14 +132,14 @@ If the board is unresponsive right after `Hard resetting via RTS pin...`, unplug
   curl -sS --data-binary @m5stack-quickjs/dist/m5stack-quickjs.bin http://m5fire.local/api/ota
   ```
 - **Note after first OTA:** `otadata` switches from `factory` to `ota_0`/`ota_1`. If you later flash `0x10000` over USB, also flash `0x510000 dist/ota_data_initial.bin`.
-- **Upload JS files over Wi-Fi:**
+- **Upload JS files over Wi-Fi** (always chain with `&&` and allow enough timeout so `/api/reboot` never interrupts a FAT write):
   ```bash
   # Boot launcher (/storage/main.js):
-  curl -sS --data-binary @m5stack-quickjs/apps/main.js "http://m5fire.local/api/upload?path=&name=main.js"
-  curl -sS -X POST "http://m5fire.local/api/reboot"
+  curl -sS --max-time 25 --data-binary @m5stack-quickjs/apps/main.js "http://m5fire.local/api/upload?path=&name=main.js" && \
+  curl -sS --max-time 6 -X POST "http://m5fire.local/api/reboot"
 
   # App (/storage/apps/my_app.js):
-  curl -sS --data-binary @m5stack-quickjs/apps/progress.js "http://m5fire.local/api/upload?path=apps&name=progress.js"
+  curl -sS --max-time 25 --data-binary @m5stack-quickjs/apps/progress.js "http://m5fire.local/api/upload?path=apps&name=progress.js"
   ```
 
 ### 4.4 Wi-Fi Provisioning & mDNS (`m5fire.local`)
@@ -227,8 +227,8 @@ Key IDs on `buttons.keys`: `KEY_A` (`0`), `KEY_B` (`1`), `KEY_C` (`2`).
 | Function | Description |
 | --- | --- |
 | `buttons.isPressed(key)` | `true` while button `0\|1\|2` is held down. |
-| `buttons.wasPressed(key)` | `true` once on press edge. |
-| `buttons.wasReleased(key)` | `true` once on release edge. |
+| `buttons.wasPressed(key)` | `true` once on press edge (note: updates internal `last` state — do not combine with `wasReleased(key)` on the same key in one frame; use `isPressed(key)` when tracking both edges). |
+| `buttons.wasReleased(key)` | `true` once on release edge (note: updates internal `last` state). |
 | `buttons.readAll()` | Returns `[aBool, bBool, cBool]` current states. |
 
 Example:
@@ -604,6 +604,7 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 - **mDNS (`m5fire.local`):** Updated `js_mdns.c` to emit RFC 6762 compliant responses (`QDCOUNT=0`, multicast to `224.0.0.251:5353` on `IP_MULTICAST_IF`, multi-question + compression support).
 - **Launcher UI (`apps/main.js`):** Added `YYYY-MM-DD HH:MM:SS` date/time in top header and bottom IP/AP footer (`IP: <sta_ip> | m5fire.local | AP: 192.168.4.1`).
 - **Auto-NTP Reliability (`js_time.c`):** Added local `ntpServer` copy and 4-attempt backoff retry (`0/3/8/20` s, `6` s timeout) on boot/`GOT_IP`.
+- **microSD Browser (`apps/sd.js`):** Added SD file/folder navigator and text previewer (using short mount/read/unmount snapshots so SPI2 returns to the LCD each frame).
 
 ### Remaining Items from `SESSION_HANDOFF.md` (`archive/v17n-v18-work`)
 1. `m5stack-quickjs/main/js_repl.c` — fix result offset overwrite, `select()` WDT panic after ~5 s connection, bind retry/logging.
