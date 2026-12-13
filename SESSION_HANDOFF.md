@@ -43,14 +43,18 @@
 ### Pending (Next Items — Ask User Before Starting Each)
 - [ ] **Roadmap #3 — BLE Car Control Implementation (`js_ble.c` GATT Client + Controller Apps):** Extend `ble` with GATT service/characteristic discovery, `write(uuid, data, noResp?)`, `read(uuid)`, `subscribe(uuid, cb)` (NimBLE central), plus a BLE RC Car controller app (supporting both 3-button driving and IMU tilt-wheel steering + throttle, paired with Web/REPL diagnostics).
 - [ ] **Roadmap #4 — Enhanced 3-Button + IMU UX (`lib/gestures.js` + `ui.js` Softkey Bar):** Reusable tap / double-tap / long-hold / auto-repeat / 2-button chord (`A+C`) detector, aligned 3-column bottom softkey labels above buttons A/B/C, hold-to-scrub IMU tilt slider, and IMU shake detector + examples.
-- [ ] **Roadmap #5 — `esp-dsp` (`ulab`-style `dsp` C Module):** `espressif/esp-dsp` `Float32Array` vector ops, matrices, FIR/IIR filters, real/complex FFT (pair with mic spectrum analyzer & IMU+Mag AHRS fusion examples).
-- [ ] **Roadmap #6 — Timers (`setTimeout` / `setInterval` / `clearTimeout` / `clearInterval`):** Non-blocking C timer queue drained in `app_loop()` (`main.c`) + examples.
-- [ ] **Roadmap #7 — QR Code Generator (`qrcodegen`):** Small ~3 KB C QR encoder (`display.drawQR()` or `qr` module) + Wi-Fi Join / URL share examples.
-- [ ] **Roadmap #8 — Compression (`tinfl` / `miniz` / `uzlib`):** Inflate/gzip decompression for compressed `.gz` web payloads or SD assets + examples.
-- [ ] **Roadmap #9 — WebSockets (`esp_websocket_client` + HTTPD `/ws`):** Real-time client & server WebSockets for Home Assistant / live remote control + examples.
-- [ ] **Roadmap #10 — 2D Sprite / Bitmap Blitter & Custom Fonts (`js_display.c`):** PSRAM offscreen sprite sheets, alpha blit, rotated bitmaps, custom fonts for 60 FPS games/dashboards.
-- [ ] **Roadmap #11 — Binary Serialization (`protobuf-c` / CBOR):** Compact binary telemetry over MQTT/BLE/HTTP using IDF's built-in `protobuf-c` component.
-- [ ] **Roadmap #12 — SQLite (`sqlite3` on `/sd/` microSD):** Offline SQL telemetry/notes storage for PSRAM+SD.
+- [ ] **Roadmap #5 — IMU + Mag Sand Simulator with NeoPixel Lights (`apps/visuals/sand.js`):** Falling-sand physics driven by IMU accelerometer tilt (`ax`, `ay`), magnetometer (`mag.read()`) swirl/attraction, and crypto randomness, lighting up the side NeoPixel bars dynamically as sand shifts and piles near edges.
+- [ ] **Roadmap #6 — Bouncing Ball with Directional NeoPixel Wall Impact (`apps/visuals/ball.js` / `balls.js`):** Highlight the specific side NeoPixel LEDs corresponding to where the ball strikes the left/right/top/bottom walls (with decay fade) when bouncing.
+- [ ] **Roadmap #7 — Game of Life Performance Optimization (`apps/visuals/life.js`):** Speed up Conway's Game of Life using flat `Uint8Array` double-buffers, only redrawing changed cells (`fillRect` diff), optional fast 32-bit/neighbor-list stepping, and faster frame pacing.
+- [ ] **Roadmap #8 — `esp-dsp` (`ulab`-style `dsp` C Module):** `espressif/esp-dsp` `Float32Array` vector ops, matrices, FIR/IIR filters, real/complex FFT (pair with mic spectrum analyzer & IMU+Mag AHRS fusion examples).
+- [ ] **Roadmap #9 — Timers (`setTimeout` / `setInterval` / `clearTimeout` / `clearInterval`):** Non-blocking C timer queue drained in `app_loop()` (`main.c`) + examples.
+- [ ] **Roadmap #10 — Background Service / Daemon Apps (`/storage/services/` + Service Registry):** Lightweight JS background services (`service.register(name, fn, intervalMs)` / auto-started `/storage/services/*.js`) that persist across foreground app switches and menu ticks, with start/stop/enable management in Settings & Web IDE (e.g., battery/charge monitor, MQTT listener, ambient LED notifier, periodic SD logger).
+- [ ] **Roadmap #11 — QR Code Generator (`qrcodegen`):** Small ~3 KB C QR encoder (`display.drawQR()` or `qr` module) + Wi-Fi Join / URL share examples.
+- [ ] **Roadmap #12 — Compression (`tinfl` / `miniz` / `uzlib`):** Inflate/gzip decompression for compressed `.gz` web payloads or SD assets + examples.
+- [ ] **Roadmap #13 — WebSockets (`esp_websocket_client` + HTTPD `/ws`):** Real-time client & server WebSockets for Home Assistant / live remote control + examples.
+- [ ] **Roadmap #14 — 2D Sprite / Bitmap Blitter & Custom Fonts (`js_display.c`):** PSRAM offscreen sprite sheets, alpha blit, rotated bitmaps, custom fonts for 60 FPS games/dashboards.
+- [ ] **Roadmap #15 — Binary Serialization (`protobuf-c` / CBOR):** Compact binary telemetry over MQTT/BLE/HTTP using IDF's built-in `protobuf-c` component.
+- [ ] **Roadmap #16 — SQLite (`sqlite3` on `/sd/` microSD):** Offline SQL telemetry/notes storage for PSRAM+SD.
 - [ ] **Standing Firmware Fix (`js_audio.c`):** Port WAV recorder pacing and task stack sizing (`wavrec` reset fix) from `archive/v17n-v18-work`.
 
 ---
