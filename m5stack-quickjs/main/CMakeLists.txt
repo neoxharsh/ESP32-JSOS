@@ -33,6 +33,7 @@ idf_component_register(
          "js_fs.c"
          "js_sd.c"
          "js_mqtt.c"
+         "js_crypto.c"
          "js_repl.c"
     INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}" ".."
     REQUIRES esp_timer esp_lcd driver fatfs wear_levelling nvs_flash esp_wifi esp_netif esp_event esp_http_server
