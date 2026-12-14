@@ -405,10 +405,10 @@ spi.close();
 | --- | --- |
 | `wifi.startScan()` | Trigger async AP scan; returns `true`. |
 | `wifi.scanBusy()` | `true` while scan is running. |
-| `wifi.scanResults()` | Returns `[{ ssid, rssi, auth }]` (up to 20 APs) or `null` if scanning/empty. |
+| `wifi.scanResults()` | Returns `[{ ssid, rssi, auth, channel, bssid }]` (up to 20 APs) or `null` if scanning/empty. |
 | `wifi.connect(ssid, pass?)` | Connect STA asynchronously (`pass` optional for open networks); returns `bool`. |
 | `wifi.disconnect()` | Disconnect STA; returns `true`. |
-| `wifi.status()` | Returns `{ state, ssid, ip, rssi }` (`state`: `"idle"\|"connecting"\|"connected"\|"failed"`). |
+| `wifi.status()` | Returns `{ state, ssid, ip, rssi, channel }` (`state`: `"idle"\|"connecting"\|"connected"\|"failed"`). |
 | `wifi.ip()` | Current STA IPv4 string (or `""` if offline). |
 | `wifi.saveConfig(ssid, pass?, tz?)` | Save STA credentials to `/storage/wifi.json` and NVS `"wifi_cfg"`; returns `bool`. |
 | `wifi.loadConfig()` | Returns `{ ssid, tz, hasPass }` or `null`. |
@@ -704,6 +704,7 @@ M5OS supports loading compiled Xtensa `.elf` modules from `/storage/` at runtime
 - **Directional NeoPixel Wall-Impact Visuals (`lib/led_impact.js`, `apps/visuals/ball.js`, `apps/visuals/balls.js`):** Added reusable directional SK6812 wall-impact & exponential decay module (`createWallImpact`) mapping Left/Right/Top/Bottom collisions onto the Fire's 10 side LEDs (`0..4` right, `5..9` left) with velocity-scaled flash, on-screen LED mirrors, and wall-impact glow.
 - **Native IMU + Mag Falling Sand + Water (`js_display.c`, `native_modules/sand.c`, `lib/sand.elf`, `apps/visuals/sand.js`):** Added `display.flushRect(x, y, w, h)` / `js_display_hw_flush_rect(...)` and 32-bit PSRAM copy + double-buffered ping-pong `spi_device_queue_trans` DMA (`36.2 ms` full / `21.7 ms` half), paired with an internal-SRAM full-screen `320x240` (`64x48` grid @ `5x5`, up to `1,250` particles) two-phase Sand + Water + Magnetometer simulator: `Btn A` pours heavy sand (sinks & displaces water upward, darkens when soaked), `Btn C` pours fluid water (levels rapidly, fills air voids underneath sand, seeps into dry sand), `tap B` resets & tares magnet, plus row-band dirty flushes and sand/water-blended side NeoPixels.
 - **Native 2D SPH Fluid Simulator (`native_modules/fluid.c`, `lib/fluid.elf`, `apps/visuals/fluid.js`):** Spatial-hashed double-density relaxation SPH (`260..440` particles, fast inverse square root, internal-SRAM `.bss` `34.5 KB`) rendered as a smoothed `80x60` (`4x4` px) free-surface metaball fluid with wave-crest foam highlights across `320x240`, driven by `360°` IMU gravity, BMM150 swirl, row-band dirty `flushRect`, side NeoPixels, and 4 fluid modes (`Water`, `Lava`, `Plasma`, `Mercury`).
+- **Hardware Field Tools & Spectrum Analyzer (`js_wifi.c`, `native_modules/spectrum.c`, `apps/hardware/*`):** Added `channel` + `bssid` to `wifi.scanResults()` and `channel` to `wifi.status()`, plus 5 hardware workbench apps: **Audio Spectrum Analyzer** (`lib/spectrum.elf`, `apps/hardware/spectrum.js`: 128-pt Radix-2 FFT @ 8 kHz + Bars / Scope+FFT / Waterfall + NeoPixel VU), **Bubble Level** (`apps/hardware/level.js`: dual vials + 2D bullseye + saved tare), **Compass + Magnet Finder** (`apps/hardware/compass.js`: tilt-compensated BMM150 + figure-8 spin calibration + µT detector), **Wi-Fi Channel & Walk Analyzer** (`apps/hardware/wifimeter.js`: Ch 1–13 congestion curves + target walk meter), and **BLE Proximity Radar** (`apps/hardware/blefinder.js`: live device list + Hot/Cold beacon tracker).
 
 ### Pending Roadmap
 Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4, #7, #8 UX/visuals/DSP and #11–#16, plus `js_audio.c` WAV recorder pacing fix).

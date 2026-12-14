@@ -4,10 +4,10 @@
  * JS API:
  *   wifi.startScan()            kick off a scan (non-blocking)
  *   wifi.scanBusy()             -> bool
- *   wifi.scanResults()          -> [{ssid, rssi, auth}, ...] or null
+ *   wifi.scanResults()          -> [{ssid, rssi, auth, channel, bssid}, ...] or null
  *   wifi.connect(ssid, pass)    connect (non-blocking; watch status())
  *   wifi.disconnect()
- *   wifi.status()               -> {state, ssid, ip, rssi}
+ *   wifi.status()               -> {state, ssid, ip, rssi, channel}
  *                                state: "idle"|"connecting"|"connected"|"failed"
  *   wifi.ip()                   -> "192.168.x.x" or ""
  *   wifi.saveConfig(ssid, pass?, tz?)  -> bool  (writes /storage/wifi.json)

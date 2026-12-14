@@ -11,9 +11,9 @@
  *     app loop.
  *
  * JS API:
- *   wifi.startScan() / scanBusy() / scanResults()  -> [{ssid,rssi,auth}]|null
+ *   wifi.startScan() / scanBusy() / scanResults()  -> [{ssid,rssi,auth,channel,bssid}]|null
  *   wifi.connect(ssid, pass?) / disconnect()
- *   wifi.status()  -> {state, ssid, ip, rssi}
+ *   wifi.status()  -> {state, ssid, ip, rssi, channel}
  *   wifi.ip()
  *   wifi.saveConfig(ssid, pass?, tz?)  -> bool   (writes /storage/wifi.json)
  *   wifi.loadConfig()                  -> {ssid,tz,hasPass}|null
@@ -407,9 +407,15 @@ static JSValue js_wifi_scan_results(JSContext *ctx, JSValueConst this_val, int a
     JSValue arr = JS_NewArray(ctx);
     for (int i = 0; i < n; i++) {
         JSValue o = JS_NewObject(ctx);
+        char bssid[18];
+        snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 tmp[i].bssid[0], tmp[i].bssid[1], tmp[i].bssid[2],
+                 tmp[i].bssid[3], tmp[i].bssid[4], tmp[i].bssid[5]);
         JS_SetPropertyStr(ctx, o, "ssid", JS_NewString(ctx, (const char *)tmp[i].ssid));
         JS_SetPropertyStr(ctx, o, "rssi", JS_NewInt32(ctx, tmp[i].rssi));
         JS_SetPropertyStr(ctx, o, "auth", JS_NewInt32(ctx, tmp[i].authmode));
+        JS_SetPropertyStr(ctx, o, "channel", JS_NewInt32(ctx, tmp[i].primary));
+        JS_SetPropertyStr(ctx, o, "bssid", JS_NewString(ctx, bssid));
         JS_SetPropertyUint32(ctx, arr, (uint32_t)i, o);
     }
     return arr;
@@ -452,12 +458,16 @@ static JSValue js_wifi_status(JSContext *ctx, JSValueConst this_val, int argc, J
     JS_SetPropertyStr(ctx, o, "ssid", JS_NewString(ctx, s_ssid));
     JS_SetPropertyStr(ctx, o, "ip", JS_NewString(ctx, s_ip));
 
-    int rssi = 0;
+    int rssi = 0, ch = 0;
     if (s_state == STA_CONNECTED) {
         wifi_ap_record_t info;
-        if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) rssi = info.rssi;
+        if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
+            rssi = info.rssi;
+            ch = info.primary;
+        }
     }
     JS_SetPropertyStr(ctx, o, "rssi", JS_NewInt32(ctx, rssi));
+    JS_SetPropertyStr(ctx, o, "channel", JS_NewInt32(ctx, ch));
     return o;
 }
 

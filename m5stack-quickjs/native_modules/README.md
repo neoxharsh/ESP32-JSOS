@@ -184,6 +184,7 @@ curl -sS --data-binary @my_module.elf "http://m5fire.local/api/upload?path=lib&n
 | `lib/hb_car.elf` | `hb_car.c` | HB-R4304 BLE RC Car smooth IMU (`atan2f` + 2-stage low-pass + cubic expo + slew limiter) + direct `js_ble_write_raw` packet engine |
 | `lib/sand.elf` | `sand.c` | Internal-SRAM full-screen `320x240` (`64x48` @ `5x5` px, row-band `flushRect`) two-phase Sand + Water seepage/displacement + IMU 360° gravity + BMM150 iron-filing swirl + side NeoPixels |
 | `lib/fluid.elf` | `fluid.c` | Real-time spatial-hash 2D SPH fluid (`80x60` @ `4x4` metaball surface + foam crests, `fast_inv_sqrt`) with 4 fluid modes, 360° IMU gravity, BMM150 vortex & NeoPixels |
+| `lib/spectrum.elf` | `spectrum.c` | Real-time 128-pt Radix-2 FFT audio spectrum (`8000 Hz` ADC1 capture via `js_audio_mic_read_raw`), Bars / Scope+FFT / Waterfall rendering + NeoPixel VU |
 | `hello_native.elf` | `hello_native.c` | Minimal starter template |
 
 ---
