@@ -46,6 +46,7 @@
 #include "js_fs.h"
 #include "js_mqtt.h"
 #include "js_crypto.h"
+#include "js_native.h"
 #include "js_logbuf.h"
 
 static const char *TAG = "m5stack-quickjs";
@@ -116,6 +117,7 @@ static void init_quickjs(void) {
     js_sd_init_js(g_ctx);
     js_mqtt_init_js(g_ctx);
     js_crypto_init(g_ctx);
+    js_native_init(g_ctx);
 
     /* Also expose a bare 'm5stack' object with millis() etc. */
     JSValue m5stack = JS_NewObject(g_ctx);

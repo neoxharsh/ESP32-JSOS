@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include "quickjs.h"
 
 /* Initialize hardware (ILI9341 via SPI on M5Stack Fire) */

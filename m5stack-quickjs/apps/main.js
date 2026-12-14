@@ -10,6 +10,7 @@ var PALETTE = [0x07E0, 0x07FF, 0xFFE0, 0xFD20, 0xF81F, 0xFFFF];
 var ROWS = 6;
 var folders = [];        // [{ name, color, items: [{ label, target }] }]
 var openFolder = -1;     // -1 = home folder view, >= 0 = inside folders[openFolder]
+var waitARelease = false;
 var folderSel = 0;
 var folderScroll = 0;
 var itemSel = 0;
@@ -192,6 +193,7 @@ function handleMenuButtons() {
     if (openFolder < 0) {
         if (aPress && folders.length > 0) {
             openFolder = folderSel;
+            waitARelease = true;
             itemSel = folders[openFolder].items.length > 0 ? 1 : 0;
             itemScroll = 0;
         } else if (bPress) {
@@ -202,6 +204,10 @@ function handleMenuButtons() {
             folderSel = r2.sel; folderScroll = r2.scroll;
         }
     } else {
+        if (waitARelease) {
+            if (!buttons.isPressed(0)) waitARelease = false;
+            aPress = false;
+        }
         var items = folderViewItems();
         if (aPress && items.length > 0) {
             var it = items[itemSel];
@@ -278,6 +284,10 @@ function drawMenu() {
             display.setText(12, 180, clipText("-> " + pstr, 58), 0x7BEF);
         }
     } else {
+        if (waitARelease) {
+            if (!buttons.isPressed(0)) waitARelease = false;
+            aPress = false;
+        }
         var items = folderViewItems();
         var iend = Math.min(itemScroll + ROWS, items.length);
         for (var j = itemScroll; j < iend; j++) {

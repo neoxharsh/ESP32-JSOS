@@ -35,12 +35,13 @@ idf_component_register(
          "js_mqtt.c"
          "js_crypto.c"
          "js_repl.c"
+         "js_native.c"
     INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}" ".."
     REQUIRES esp_timer esp_lcd driver fatfs wear_levelling nvs_flash esp_wifi esp_netif esp_event esp_http_server
              heap esp_psram lwip json
              esp_driver_i2c esp_driver_spi esp_driver_rmt esp_driver_dac esp_adc bt
              mqtt app_update partition_table esp_http_client esp-tls mbedtls
-             esp_driver_tsens esp_driver_sdspi sdmmc
+             esp_driver_tsens esp_driver_sdspi sdmmc espressif__elf_loader
 )
 
 # ---- Separate FAT+WL storage image (apps only, no firmware embedding) -----
