@@ -16,7 +16,7 @@ try { neopixel.setup(15, 10, 110); } catch (e) {}
 var cal = { ox: 0, oy: 0, ozErr: 0 };
 try {
     if (fs.exists(CAL_PATH)) {
-        var loaded = JSON.parse(fs.read(CAL_PATH));
+        var loaded = JSON.parse(fs.readText(CAL_PATH));
         if (loaded && typeof loaded.ox === "number") cal = loaded;
     }
 } catch (e) {}
@@ -33,7 +33,7 @@ var aHandledHold = false;
 var bDownAt = -1;
 
 function saveCal() {
-    try { fs.write(CAL_PATH, JSON.stringify(cal)); } catch (e) {}
+    try { fs.writeText(CAL_PATH, JSON.stringify(cal)); } catch (e) {}
 }
 
 function fmt1(v) {

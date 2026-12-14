@@ -48,7 +48,7 @@ function recomputeCal() {
 
 try {
     if (fs.exists(CAL_PATH)) {
-        var loaded = JSON.parse(fs.read(CAL_PATH));
+        var loaded = JSON.parse(fs.readText(CAL_PATH));
         if (loaded && typeof loaded.minX === "number") {
             cal = loaded;
             recomputeCal();
@@ -104,7 +104,7 @@ function finishCalibration() {
         cal.minZ = calMin.z; cal.maxZ = calMax.z;
         cal.calibrated = true;
         recomputeCal();
-        try { fs.write(CAL_PATH, JSON.stringify(cal)); } catch (e) {}
+        try { fs.writeText(CAL_PATH, JSON.stringify(cal)); } catch (e) {}
     }
     baseB = null;
 }
