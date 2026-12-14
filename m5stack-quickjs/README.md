@@ -69,3 +69,17 @@ setLoop(loop);
 ### `m5stack` module
 - `m5stack.millis()` — milliseconds since boot
 - `m5stack.setLoop(fn)` — register the main loop callback
+
+
+## Dynamic Native C Modules (`loadNative`)
+
+Compiled Xtensa `.elf` modules in `/storage/` can be loaded at runtime without reflashing the base firmware:
+
+```js
+const fire = loadNative("fire.elf");
+m5stack.setLoop(() => fire.step());
+```
+
+* **Build a module:** `./native_modules/build_module.sh native_modules/my_mod.c`
+* **Upload to device:** `curl -X POST "http://m5fire.local/api/upload?name=my_mod.elf" --data-binary @native_modules/my_mod.elf`
+* **Included modules:** `fire.elf`, `mandelbrot.elf`, `life.elf`, `ulab_native.elf`, `hello_native.elf`.
