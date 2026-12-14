@@ -406,3 +406,13 @@ sent, DAC tone sent (audibility unconfirmed).
 - Calendar/netclock: persist last-set time in NVS (survive reboot w/o Wi-Fi).
 - Mag: rotate-to-calibrate hard/soft-iron helper.
 - Web UI: file download (read endpoints exist in spirit; /api/download missing).
+
+
+---
+
+## Dec 14 2026 — Dynamic Native ELF Modules (`loadNative`)
+
+* Added `espressif/elf_loader` (`main/js_native.c`, `main/js_native.h`) with `CONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT=y` and `CONFIG_ELF_LOADER_LOAD_PSRAM=y` (plus `CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y` and `CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y` for IRAM headroom).
+* Built & uploaded native `.elf` modules to `/storage/`: `fire.elf`, `mandelbrot.elf`, `life.elf`, `ulab_native.elf`.
+* Updated `apps/visuals/fire.js`, `apps/visuals/fractal.js`, and `apps/visuals/life.js` to use `loadNative(...)`.
+* Fixed `apps/main.js` folder-enter bounce (`waitARelease`) so pressing `A` to open a folder no longer immediately launches the first app.
