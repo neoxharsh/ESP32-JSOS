@@ -47,6 +47,8 @@
 #include "js_mqtt.h"
 #include "js_crypto.h"
 #include "js_native.h"
+#include "js_timer.h"
+#include "js_service.h"
 #include "js_logbuf.h"
 
 static const char *TAG = "m5stack-quickjs";
@@ -118,6 +120,8 @@ static void init_quickjs(void) {
     js_mqtt_init_js(g_ctx);
     js_crypto_init(g_ctx);
     js_native_init(g_ctx);
+    js_timer_init(g_ctx);
+    js_service_init(g_ctx);
 
     /* Also expose a bare 'm5stack' object with millis() etc. */
     JSValue m5stack = JS_NewObject(g_ctx);
@@ -145,7 +149,8 @@ static void init_quickjs(void) {
 
     JS_FreeValue(g_ctx, global);
 
-    /* Load and run the default app */
+    /* Auto-start enabled /storage/services/ scripts, then load launcher/bootApp */
+    js_service_boot();
     js_app_boot();
 }
 
@@ -277,6 +282,8 @@ void app_loop(void) {
     js_watchdog_beat();
     js_settings_tick();
     js_repl_poll();
+    js_timer_poll(g_ctx);
+    js_service_poll(g_ctx);
 
     /* Process any pending JS jobs (e.g. promises, async callbacks) */
     JSContext *cur_ctx;

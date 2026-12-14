@@ -51,6 +51,7 @@
 #include "js_settings.h"
 #include "js_logbuf.h"
 #include "js_ota.h"
+#include "js_service.h"
 #include "js_temp.h"
 #include "js_neopixel.h"
 #include "js_audio.h"
@@ -685,6 +686,82 @@ static esp_err_t api_settings_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t api_services_get(httpd_req_t *req)
+{
+    char *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = malloc(4096);
+    if (!buf) {
+        send_json(req, "{\"services\":[]}");
+        return ESP_OK;
+    }
+    js_service_list_json(buf, 4096);
+    send_json(req, buf);
+    free(buf);
+    return ESP_OK;
+}
+
+static esp_err_t api_services_post(httpd_req_t *req)
+{
+    char buf[256];
+    int remaining = req->content_len;
+    if (remaining <= 0 || remaining > (int)sizeof(buf) - 1) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad body\"}");
+        return ESP_OK;
+    }
+    int received = httpd_req_recv(req, buf, remaining);
+    if (received <= 0) {
+        send_json(req, "{\"ok\":false,\"error\":\"recv failed\"}");
+        return ESP_OK;
+    }
+    buf[received] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        send_json(req, "{\"ok\":false,\"error\":\"bad json\"}");
+        return ESP_OK;
+    }
+    const char *action = cJSON_GetStringValue(cJSON_GetObjectItem(root, "action"));
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(root, "name"));
+    bool ok = false;
+
+    if (action && strcmp(action, "boot") == 0) {
+        char out[128];
+        ok = js_repl_eval_sync("service.boot()", 4000, out, sizeof(out));
+    } else if (action && name && name[0]) {
+        char safe[40];
+        size_t j = 0;
+        for (size_t i = 0; name[i] && j + 1 < sizeof(safe); i++) {
+            char c = name[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+                safe[j++] = c;
+            }
+        }
+        safe[j] = '\0';
+
+        if (strcmp(action, "enable") == 0) {
+            ok = js_service_set_enabled(safe, true);
+        } else if (strcmp(action, "disable") == 0) {
+            ok = js_service_set_enabled(safe, false);
+        } else if (safe[0]) {
+            char code[128], out[128];
+            if (strcmp(action, "start") == 0) {
+                snprintf(code, sizeof(code), "service.start(\"%s\")", safe);
+                ok = js_repl_eval_sync(code, 4000, out, sizeof(out));
+            } else if (strcmp(action, "stop") == 0) {
+                snprintf(code, sizeof(code), "service.stop(\"%s\")", safe);
+                ok = js_repl_eval_sync(code, 4000, out, sizeof(out));
+            } else if (strcmp(action, "unregister") == 0) {
+                snprintf(code, sizeof(code), "service.unregister(\"%s\")", safe);
+                ok = js_repl_eval_sync(code, 4000, out, sizeof(out));
+            }
+        }
+    }
+    cJSON_Delete(root);
+    send_json(req, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    return ESP_OK;
+}
+
 static esp_err_t api_settings_post(httpd_req_t *req)
 {
     char buf[1024];
@@ -1000,7 +1077,7 @@ static void wifi_start(void) {
      * 15 s send timeout avoids aborting large responses on brief Wi-Fi stalls. */
     config.stack_size = 8192;   /* 4096 default overflows during FatFS + WL writes */
     config.max_open_sockets = 6;
-    config.max_uri_handlers = 28;
+    config.max_uri_handlers = 32;
     config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
     if (httpd_start(&server, &config) != ESP_OK) {
@@ -1031,6 +1108,8 @@ static void wifi_start(void) {
     httpd_uri_t fw_backup = { .uri = "/api/firmware/backup", .method = HTTP_GET, .handler = api_firmware_backup };
     httpd_uri_t eval_post = { .uri = "/api/eval", .method = HTTP_POST, .handler = api_eval };
     httpd_uri_t screen_get = { .uri = "/api/screen", .method = HTTP_GET, .handler = api_screen };
+    httpd_uri_t services_get = { .uri = "/api/services", .method = HTTP_GET, .handler = api_services_get };
+    httpd_uri_t services_post = { .uri = "/api/services", .method = HTTP_POST, .handler = api_services_post };
 
     httpd_register_uri_handler(server, &root);
     httpd_register_uri_handler(server, &legacy);
@@ -1055,6 +1134,8 @@ static void wifi_start(void) {
     httpd_register_uri_handler(server, &fw_backup);
     httpd_register_uri_handler(server, &eval_post);
     httpd_register_uri_handler(server, &screen_get);
+    httpd_register_uri_handler(server, &services_get);
+    httpd_register_uri_handler(server, &services_post);
 
     ESP_LOGI(TAG, "file manager: http://192.168.4.1/ (AP: M5Stack-QuickJS / quickjs123)");
 }

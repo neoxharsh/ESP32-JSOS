@@ -26,6 +26,7 @@
    - [`settings`](#615-settings)
    - [`watchdog` & `temp`](#616-watchdog--temp)
    - [`crypto`](#617-crypto)
+   - [`timers` (`setTimeout` / `setInterval`) & `service`](#618-timers--service)
 7. [HTTP Web API & TCP REPL Reference](#7-http-web-api--tcp-repl-reference)
 8. [Key `sdkconfig.defaults` Decisions](#8-key-sdkconfigdefaults-decisions)
 9. [Dynamic Native C Modules (`loadNative`)](#9-dynamic-native-c-modules-loadnative)
@@ -646,6 +647,8 @@ Available on `http://m5fire.local/`, STA IP, and `http://192.168.4.1/` (`stack_s
 | `GET /api/ota/status` | `{ ok, current, next }` |
 | `POST /api/ota` | Stream `.bin` into next OTA slot and reboot |
 | `GET /api/firmware/backup` | Download currently running app partition `.bin` |
+| `GET /api/services` | List registered and `/storage/services/*.js` background services |
+| `POST /api/services` | Control background service (`{ action: "start"\|"stop"\|"enable"\|"disable"\|"unregister"\|"boot", name }`) |
 
 ### 7.2 TCP REPL (`js_repl.c`)
 - Port **`3333`**, line-delimited (`\n` / `\r\n`), evaluated on main loop via `js_repl_poll()`. Returns `console.log` output + expression value (or `ERR: ...`); `exit`/`quit` closes session.
@@ -695,7 +698,8 @@ M5OS supports loading compiled Xtensa `.elf` modules from `/storage/` at runtime
 - **Native `crypto` Module (`js_crypto.c`, `js_crypto.h`):** Exposed hardware RNG + `mbedtls` primitives (`randomBytes`, `randomUUID`, `randomFloat`, `randomInt`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` w/ URL-safe mode, `aesEncrypt`/`Decrypt` AES-GCM, and `totp`), updated `apps/visuals/cube3d.js` with `IMU+MAG` orientation + tare, and added 3 crypto examples (`apps/tools/totp.js`, `apps/tools/cryptobench.js`, `apps/web/jwtdemo.js`).
 - **Dynamic Native C Modules & Full Firmware Symbol Exports (`js_native.c`, `native_modules/`):** Added `loadNative()` ELF loader (`espressif/elf_loader`), exported all firmware hardware/OS/QuickJS/math/RTOS C APIs + `CONFIG_ELF_LOADER_ESPIDF_SYMBOLS` / `LIBC_SYMBOLS`, built `lib/{fire,life,mandelbrot,ulab_native,hb_car}.elf`, fixed `IDLE0` `task_wdt` (`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n`), and fixed `apps/main.js` folder-enter `aPress` scope & button release guard.
 - **BLE GATT Client & HB-R4304 RC Car Controller (`js_ble.c`, `apps/tools/hb_car.js`, `native_modules/hb_car.c`):** Added NimBLE GATT characteristic discovery, `write`/`read`/`subscribe`/`notifications`, fixed `scan_itvl`/`scan_window` (`rc=530`), and built a smooth IMU-tilt & button RC car controller (`lib/hb_car.elf`) with IMU zeroing and Start/Stop safety toggle.
+- **Non-blocking Timers & Background Services (`js_timer.c`, `js_service.c`, `web_ui.h`, `js_transfer.c`):** Added `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` drained in `app_loop()`, persistent `service` registry + `/storage/services/*.js` auto-start, `/api/services` HTTP management + Web IDE/Settings UI, `apps/tools/services.js`, `apps/tools/timers_demo.js`, and `services/batt_watch.js`.
 
 ### Pending Roadmap
-Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4 UX gestures through #16 `sqlite3`, plus `js_audio.c` WAV recorder pacing fix).
+Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4–#8 UX/visuals/DSP and #11–#16, plus `js_audio.c` WAV recorder pacing fix).
 

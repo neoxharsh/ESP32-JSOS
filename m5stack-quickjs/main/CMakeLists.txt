@@ -36,6 +36,8 @@ idf_component_register(
          "js_crypto.c"
          "js_repl.c"
          "js_native.c"
+         "js_timer.c"
+         "js_service.c"
     INCLUDE_DIRS "." "${CMAKE_CURRENT_SOURCE_DIR}" ".."
     REQUIRES esp_timer esp_lcd driver fatfs wear_levelling nvs_flash esp_wifi esp_netif esp_event esp_http_server
              heap esp_psram lwip json
@@ -52,10 +54,13 @@ add_custom_target(storage_stage ALL
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${STORAGE_STAGE_DIR}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGE_DIR}/apps
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGE_DIR}/lib
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGE_DIR}/services
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${CMAKE_CURRENT_SOURCE_DIR}/../apps ${STORAGE_STAGE_DIR}/apps
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${CMAKE_CURRENT_SOURCE_DIR}/../lib ${STORAGE_STAGE_DIR}/lib
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_CURRENT_SOURCE_DIR}/../services ${STORAGE_STAGE_DIR}/services
     COMMAND ${CMAKE_COMMAND} -E rename
             ${STORAGE_STAGE_DIR}/apps/main.js ${STORAGE_STAGE_DIR}/main.js
     VERBATIM

@@ -158,6 +158,8 @@ curl -sS --data-binary @my_module.elf "http://m5fire.local/api/upload?path=lib&n
 | `js_ota_begin`, `js_ota_write`, `js_ota_finish`, `js_ota_abort` | OTA partition streaming lifecycle |
 | `js_ota_current_partition`, `js_ota_next_partition`, `js_ota_running_size`, `js_ota_read_at` | Active/target OTA partition inspection |
 | `js_repl_eval_sync` | `bool js_repl_eval_sync(const char *code, int timeout_ms, char *out, size_t outsz)` — Evaluate JS on main loop |
+| `js_timer_active_count`, `js_timer_clear` | Inspect active JS timer count and cancel timer by ID (`include/js_timer.h`) |
+| `js_service_start_by_name`, `js_service_stop_by_name`, `js_service_set_enabled`, `js_service_is_enabled`, `js_service_count` | Manage background daemon services (`include/js_service.h`) |
 
 ### 2.9 Timing, RTOS & Hardware-FPU Math
 

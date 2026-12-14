@@ -15,9 +15,11 @@
 #include "js_ota.h"
 #include "js_power.h"
 #include "js_repl.h"
+#include "js_service.h"
 #include "js_settings.h"
 #include "js_temp.h"
 #include "js_time.h"
+#include "js_timer.h"
 #include "js_watchdog.h"
 #include "js_wifi.h"
 
@@ -143,6 +145,13 @@ static const struct esp_elfsym s_native_syms[] = {
     ESP_ELFSYM_EXPORT(js_ota_running_size),
     ESP_ELFSYM_EXPORT(js_ota_read_at),
     ESP_ELFSYM_EXPORT(js_repl_eval_sync),
+    ESP_ELFSYM_EXPORT(js_timer_active_count),
+    ESP_ELFSYM_EXPORT(js_timer_clear),
+    ESP_ELFSYM_EXPORT(js_service_start_by_name),
+    ESP_ELFSYM_EXPORT(js_service_stop_by_name),
+    ESP_ELFSYM_EXPORT(js_service_set_enabled),
+    ESP_ELFSYM_EXPORT(js_service_is_enabled),
+    ESP_ELFSYM_EXPORT(js_service_count),
 
     /* Timing / RTOS / Math */
     ESP_ELFSYM_EXPORT(esp_timer_get_time),
