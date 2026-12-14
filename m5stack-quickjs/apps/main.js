@@ -284,10 +284,6 @@ function drawMenu() {
             display.setText(12, 180, clipText("-> " + pstr, 58), 0x7BEF);
         }
     } else {
-        if (waitARelease) {
-            if (!buttons.isPressed(0)) waitARelease = false;
-            aPress = false;
-        }
         var items = folderViewItems();
         var iend = Math.min(itemScroll + ROWS, items.length);
         for (var j = itemScroll; j < iend; j++) {

@@ -172,42 +172,45 @@ fail:
 
 /* ================= JS API ================= */
 
-static JSValue js_imu_setup(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+bool js_imu_setup_raw(int addr)
 {
-    int addr = 0;
-    if (argc >= 1 && JS_ToInt32(ctx, &addr, argv[0]))
-        return JS_ThrowTypeError(ctx, "imu.setup(addr?)");
-
     if (addr == 0) {
         /* Auto-detect: SH200Q first (0x6C), then MPU family (0x68/0x69). */
         uint8_t id = 0;
         if (js_i2c_read_regs(0x6C, SH_REG_WHOAMI, &id, 1) == ESP_OK && id == 0x18 &&
             sh200q_init(0x6C)) {
             ESP_LOGI(TAG, "SH200Q at 0x6C");
-            return JS_TRUE;
+            return true;
         }
         for (addr = 0x68; addr <= 0x69; addr++) {
             if (mpu_init(addr)) {
                 ESP_LOGI(TAG, "MPU6886/6050 at 0x%02X", addr);
-                return JS_TRUE;
+                return true;
             }
         }
-        return JS_FALSE;
+        return false;
     }
 
-    /* Explicit address: SH200Q if its WHOAMI matches, else MPU family. */
     uint8_t id = 0;
     if (addr == 0x6C &&
         js_i2c_read_regs(0x6C, SH_REG_WHOAMI, &id, 1) == ESP_OK && id == 0x18 &&
         sh200q_init(0x6C)) {
         ESP_LOGI(TAG, "SH200Q at 0x6C");
-        return JS_TRUE;
+        return true;
     }
     if (mpu_init(addr)) {
         ESP_LOGI(TAG, "MPU6886/6050 at 0x%02X", addr);
-        return JS_TRUE;
+        return true;
     }
-    return JS_FALSE;
+    return false;
+}
+
+static JSValue js_imu_setup(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int addr = 0;
+    if (argc >= 1 && JS_ToInt32(ctx, &addr, argv[0]))
+        return JS_ThrowTypeError(ctx, "imu.setup(addr?)");
+    return JS_NewBool(ctx, js_imu_setup_raw(addr));
 }
 
 static JSValue js_imu_whoami(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -220,36 +223,36 @@ static JSValue js_imu_whoami(JSContext *ctx, JSValueConst this_val, int argc, JS
     return JS_NewInt32(ctx, id);
 }
 
-static JSValue js_imu_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+bool js_imu_read_raw(float *out_ax, float *out_ay, float *out_az,
+                     float *out_gx, float *out_gy, float *out_gz, float *out_temp)
 {
-    if (s_chip == CHIP_NONE)
-        return JS_ThrowTypeError(ctx, "imu not initialized — call imu.setup()");
+    if (s_chip == CHIP_NONE) return false;
 
     int16_t ax, ay, az, gx, gy, gz;
     float temp;
 
     if (s_chip == CHIP_SH200Q) {
         uint8_t b[6];
-        if (js_i2c_read_regs(0x6C, SH_REG_OUT_ACC, b, 6) != ESP_OK)
-            return JS_ThrowTypeError(ctx, "imu read failed");
+        if (js_i2c_read_regs(0x6C, SH_REG_OUT_ACC, b, 6) != ESP_OK) return false;
         /* SH200Q data is little-endian (unlike the MPU family). */
         ax = (int16_t)((b[1] << 8) | b[0]);
         ay = (int16_t)((b[3] << 8) | b[2]);
         az = (int16_t)((b[5] << 8) | b[4]);
-        if (js_i2c_read_regs(0x6C, SH_REG_OUT_GYRO, b, 6) != ESP_OK)
-            return JS_ThrowTypeError(ctx, "imu read failed");
+        if (js_i2c_read_regs(0x6C, SH_REG_OUT_GYRO, b, 6) != ESP_OK) return false;
         gx = (int16_t)((b[1] << 8) | b[0]);
         gy = (int16_t)((b[3] << 8) | b[2]);
         gz = (int16_t)((b[5] << 8) | b[4]);
-        uint8_t t[2];
         temp = 21.0f;
-        if (js_i2c_read_regs(0x6C, SH_REG_OUT_TEMP, t, 2) == ESP_OK) {
-            temp = (int16_t)((t[1] << 8) | t[0]) / 333.87f + 21.0f;
+        if (out_temp) {
+            uint8_t t[2];
+            if (js_i2c_read_regs(0x6C, SH_REG_OUT_TEMP, t, 2) == ESP_OK) {
+                temp = (int16_t)((t[1] << 8) | t[0]) / 333.87f + 21.0f;
+            }
         }
     } else {
         uint8_t b[14];
         if (js_i2c_read_regs((uint16_t)s_addr, MPU_REG_ACCEL_XOUT_H, b, sizeof(b)) != ESP_OK)
-            return JS_ThrowTypeError(ctx, "imu read failed");
+            return false;
         ax = (int16_t)((b[0] << 8) | b[1]);
         ay = (int16_t)((b[2] << 8) | b[3]);
         az = (int16_t)((b[4] << 8) | b[5]);
@@ -260,14 +263,33 @@ static JSValue js_imu_read(JSContext *ctx, JSValueConst this_val, int argc, JSVa
         temp = tp / 326.8f + 25.0f;
     }
 
+    if (out_ax) *out_ax = ax * s_a_res;
+    if (out_ay) *out_ay = ay * s_a_res;
+    if (out_az) *out_az = az * s_a_res;
+    if (out_gx) *out_gx = gx * s_g_res;
+    if (out_gy) *out_gy = gy * s_g_res;
+    if (out_gz) *out_gz = gz * s_g_res;
+    if (out_temp) *out_temp = temp;
+    return true;
+}
+
+static JSValue js_imu_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (s_chip == CHIP_NONE)
+        return JS_ThrowTypeError(ctx, "imu not initialized — call imu.setup()");
+
+    float ax, ay, az, gx, gy, gz, temp;
+    if (!js_imu_read_raw(&ax, &ay, &az, &gx, &gy, &gz, &temp))
+        return JS_ThrowTypeError(ctx, "imu read failed");
+
     JSValue obj = JS_NewObject(ctx);
 #define SET_F(name, val) JS_SetPropertyStr(ctx, obj, name, JS_NewFloat64(ctx, (val)))
-    SET_F("ax", ax * s_a_res);
-    SET_F("ay", ay * s_a_res);
-    SET_F("az", az * s_a_res);
-    SET_F("gx", gx * s_g_res);
-    SET_F("gy", gy * s_g_res);
-    SET_F("gz", gz * s_g_res);
+    SET_F("ax", ax);
+    SET_F("ay", ay);
+    SET_F("az", az);
+    SET_F("gx", gx);
+    SET_F("gy", gy);
+    SET_F("gz", gz);
     SET_F("temp", temp);
 #undef SET_F
     return obj;

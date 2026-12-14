@@ -303,6 +303,43 @@ static int np_apply(int v)
     return out > 255 ? 255 : out;
 }
 
+bool js_np_set_pixel_raw(int idx, int r, int g, int b)
+{
+    if (!s_buf || idx < 0 || idx >= s_num) return false;
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    uint8_t wire[3];
+    np_put(wire, r, g, b);
+    s_buf[idx * 3 + 0] = wire[0];
+    s_buf[idx * 3 + 1] = wire[1];
+    s_buf[idx * 3 + 2] = wire[2];
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+    return true;
+}
+
+bool js_np_fill_raw(int r, int g, int b)
+{
+    if (!s_buf) return false;
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    uint8_t wire[3];
+    np_put(wire, r, g, b);
+    for (int i = 0; i < s_num; i++) {
+        s_buf[i * 3 + 0] = wire[0];
+        s_buf[i * 3 + 1] = wire[1];
+        s_buf[i * 3 + 2] = wire[2];
+    }
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+    return true;
+}
+
+bool js_np_show_raw(void)
+{
+    if (!s_buf || !s_chan || !s_encoder) return false;
+    if (s_buf_lock) xSemaphoreTake(s_buf_lock, portMAX_DELAY);
+    esp_err_t err = np_transmit_locked();
+    if (s_buf_lock) xSemaphoreGive(s_buf_lock);
+    return err == ESP_OK;
+}
+
 static JSValue js_np_set_pixel(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     int i, r, g, b;

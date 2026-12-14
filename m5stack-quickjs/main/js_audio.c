@@ -184,10 +184,15 @@ static JSValue js_audio_tone(JSContext *ctx, JSValueConst this_val, int argc, JS
     return JS_TRUE;
 }
 
-static JSValue js_audio_stop(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+void js_audio_stop_raw(void)
 {
     s_tone_active = false;
     s_play_active = false;   /* also stops WAV playback */
+}
+
+static JSValue js_audio_stop(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    js_audio_stop_raw();
     return JS_TRUE;
 }
 
@@ -229,14 +234,19 @@ static bool audio_mic_init(void)
     return true;
 }
 
+int js_audio_mic_read_raw(void)
+{
+    if (s_rec_active || !audio_mic_init()) return -1;
+    int raw = 0;
+    if (adc_oneshot_read(s_adc, s_mic_chan, &raw) != ESP_OK) return -1;
+    return raw;
+}
+
 static JSValue js_audio_mic_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     if (s_rec_active) return JS_NewInt32(ctx, -1);   /* recorder owns the ADC */
-    if (!audio_mic_init())
-        return JS_ThrowTypeError(ctx, "audio: mic init failed");
-    int raw = 0;
-    if (adc_oneshot_read(s_adc, s_mic_chan, &raw) != ESP_OK)
-        return JS_ThrowTypeError(ctx, "mic read failed");
+    int raw = js_audio_mic_read_raw();
+    if (raw < 0) return JS_ThrowTypeError(ctx, "mic read failed");
     return JS_NewInt32(ctx, raw);
 }
 

@@ -35,5 +35,7 @@
 
 void js_audio_init(JSContext *ctx);
 bool js_audio_web_tone(int freq, int ms);
+void js_audio_stop_raw(void);
+int  js_audio_mic_read_raw(void);
 
 #endif /* JS_AUDIO_H */

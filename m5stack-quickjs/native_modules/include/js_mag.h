@@ -12,8 +12,11 @@
 #ifndef JS_MAG_H
 #define JS_MAG_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "quickjs.h"
 
 void js_mag_init(JSContext *ctx);
+bool js_mag_read_raw(int16_t *x, int16_t *y, int16_t *z);
 
 #endif /* JS_MAG_H */

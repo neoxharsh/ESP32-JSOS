@@ -20,8 +20,11 @@
 #ifndef JS_POWER_H
 #define JS_POWER_H
 
+#include <stdbool.h>
 #include "quickjs.h"
 
 void js_power_init(JSContext *ctx);
+int js_power_battery_level(void);
+bool js_power_charging(void);
 
 #endif /* JS_POWER_H */

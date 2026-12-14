@@ -2,7 +2,7 @@
 //
 // Buttons: A = reseed   hold B 1s = return to menu
 
-var life = loadNative("life.elf");
+var life = loadNative("lib/life.elf");
 life.seed();
 
 var fpsFrames = 0, lastFpsMs = m5stack.millis(), fps = 0;

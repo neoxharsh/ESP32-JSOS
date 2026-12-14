@@ -28,7 +28,8 @@
    - [`crypto`](#617-crypto)
 7. [HTTP Web API & TCP REPL Reference](#7-http-web-api--tcp-repl-reference)
 8. [Key `sdkconfig.defaults` Decisions](#8-key-sdkconfigdefaults-decisions)
-9. [Changelog & Pending Work](#9-changelog--pending-work)
+9. [Dynamic Native C Modules (`loadNative`)](#9-dynamic-native-c-modules-loadnative)
+10. [Changelog & Pending Work](#10-changelog--pending-work)
 
 ---
 
@@ -479,10 +480,15 @@ NimBLE central stack (lazy-initialized on first `ble.init()` / `ble.startScan()`
 | `ble.startScan(ms?)` | Start GAP discovery (`ms` default `5000`, `0` = continuous); returns `bool`. |
 | `ble.scanBusy()` | `true` while scanning. |
 | `ble.stopScan()` | Cancel active scan; returns `true`. |
-| `ble.scanResults()` | Returns `[{ address, rssi, name }]` (up to 32) or `null`. |
-| `ble.connect("AA:BB:CC:DD:EE:FF")` | Connect to BLE address; returns `bool`. |
+| `ble.scanResults()` | Returns `[{ address, addrType, rssi, name }]` (up to 32) or `null`. |
+| `ble.connect("AA:BB:CC:DD:EE:FF", addrType?)` | Connect to BLE address (`addrType`: `0`=public, `1`=random, auto-detected if scanned); auto-discovers all GATT characteristics; returns `bool`. |
 | `ble.disconnect()` | Terminate active BLE connection; returns `true`. |
-| `ble.status()` | Returns `{ state, address }` (`state`: `"off"\|"ready"\|"scanning"\|"connected"`). |
+| `ble.status()` | Returns `{ state, address, discovered, discovering, chars }`. |
+| `ble.discoveryBusy()` | `true` while GATT characteristic discovery is in progress. |
+| `ble.characteristics()` | Returns `[{ uuid, handle, properties }]` for all discovered characteristics. |
+| `ble.write(uuid, data, noResp?)` | Write `Uint8Array` / `ArrayBuffer` / `Array` / `string` to 16-bit (`"ae01"`) or 128-bit UUID; returns `bool`. |
+| `ble.read(uuid)` / `ble.readResult()` | Initiate async GATT read and poll resulting `ArrayBuffer` (`null` until ready). |
+| `ble.subscribe(uuid)` / `ble.notifications()` | Enable CCCD notifications and drain queued `{ handle, data }` packets. |
 
 Example:
 ```javascript
@@ -658,30 +664,18 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 
 ---
 
-## Dynamic Native C Modules (`loadNative`)
+## 9. Dynamic Native C Modules (`loadNative`)
 
-The base firmware includes `espressif/elf_loader` (`main/js_native.c`, `main/js_native.h`) so compiled Xtensa `.elf` modules in `/storage/` can be loaded at runtime from JS without reflashing the firmware:
+M5OS supports loading compiled Xtensa `.elf` modules from `/storage/` at runtime via `loadNative("lib/<mod>.elf")` (`espressif/elf_loader` in `main/js_native.c`).
 
-```js
-const fire = loadNative("fire.elf");   // elf_loader prepends /storage/
-m5stack.setLoop(() => fire.step());
-```
-
-### Headers & Build
-* **Local headers:** Copied to `m5stack-quickjs/native_modules/include/` (`quickjs.h`, `js_display.h`, `compat.h`) for easy reference.
-* **Build a module:** `./m5stack-quickjs/native_modules/build_module.sh <source.c>`
-  * Compiles with `xtensa-esp32-elf-gcc -mlongcalls -fno-common -fPIC -O2 -shared -nostdlib -e js_init_module`.
-  * **Important:** Avoid `double` soft-float helpers (`__floatsidf`, `__truncdfsf2`, `__divsf3`); use single-precision `float` (ESP32 hardware FPU) + `JS_ToInt32` fixed-point/micro-units, and replace runtime `float` division with compile-time constant multiplication.
-* **Upload to device:** `curl -X POST "http://m5fire.local/api/upload?name=my_mod.elf" --data-binary @my_mod.elf`
-
-### Exported Symbols (`main/js_native.c`)
-* **QuickJS Core:** `JS_NewCFunction2`, `JS_SetPropertyStr`, `JS_GetPropertyStr`, `JS_NewObject`, `JS_NewArray`, `JS_ToInt32`, `JS_ToFloat64`, `JS_ToCStringLen2`, `JS_FreeCString`, `JS_NewString`, `JS_ThrowTypeError`, `JS_ThrowRangeError`, `JS_GetRuntime`, `JS_FreeValue`, `JS_DupValue`, `JS_NewInt32`, `JS_NewFloat64`, `JS_NewBool`, `js_malloc`, `js_free`, `js_realloc`
-* **Display & Framebuffer:** `js_display_framebuffer()`, `js_display_width()`, `js_display_height()`, `js_display_hw_flush()`
-* **Included modules:** `fire.elf`, `mandelbrot.elf`, `life.elf`, `ulab_native.elf`, `hello_native.elf`
+- **Full Guide & Complete Exported Symbol Reference:** [`m5stack-quickjs/native_modules/README.md`](m5stack-quickjs/native_modules/README.md)
+- **Mirrored C Headers:** [`m5stack-quickjs/native_modules/include/`](m5stack-quickjs/native_modules/include/)
+- **Build & Upload:** `./m5stack-quickjs/native_modules/build_module.sh <mod.c>` → upload `.elf` to `/storage/lib/` (`POST /api/upload?path=lib&name=<mod>.elf`).
+- **Export Coverage:** `s_native_syms[]` exports QuickJS core APIs, Display/Image, Buttons, I2C, IMU, Mag, Temp, Power, NeoPixel, Audio, BLE GATT, Wi-Fi, mDNS, Time, Settings, Storage/Watchdog/Logbuf/Mem/OTA/REPL, FreeRTOS/Timer, and single-precision `<math.h>` (plus ESP-IDF & Newlib symbols via `CONFIG_ELF_LOADER_ESPIDF_SYMBOLS=y` and `CONFIG_ELF_LOADER_LIBC_SYMBOLS=y`).
 
 ---
 
-## 9. Changelog & Pending Work
+## 10. Changelog & Pending Work
 
 ### Completed on `main`
 - **NeoPixel GRB + `progress()` API:** Fixed default wire color order to `GRB`, added `neopixel.colorOrder()`, `neopixel.progress()`, and `apps/progress.js`.
@@ -699,7 +693,9 @@ m5stack.setLoop(() => fire.step());
 - **Web IDE & REPL Hardening (`web_ui.h`, `js_repl.c`, `js_transfer.c`):** Fixed `js_repl.c` result offset overwrite, `select()` WDT tight-spin, and bind retry; added `url_decode()` (`query_val`) so URL-encoded paths (`apps%2F...`) work across all endpoints, `js_repl_eval_sync()` (`POST /api/eval`), `GET /api/screen?fmt=rle` PackBits16 RLE fast screen mirror, and full-viewport **Editor** tab (collapsible folder tree + `+ File` / `+ Dir`, syntax highlighting, M5OS API auto-complete, line numbers, snippets, find, `m5osRunApp` Save & live hot-run, generous REPL console + live log tail, `320x240` screen mirror, draggable splitters, Side/Bottom shift, Swap, pane collapse & per-pane maximize persisted in `localStorage`).
 - **ES6 Module Loader & Libraries (`js_app_loader.c`, `lib/`, `web_ui.h`):** Registered `JS_SetModuleLoaderFunc()` supporting bare (`/storage/lib/` & `/sd/lib/`), `lib/`, relative `./`, and absolute VFS imports; added `/storage/lib/` to Web IDE workspace tree; added `lib/math.js`, `lib/ui.js`, and 3 example apps (`apps/visuals/cube3d.js`, `apps/tools/sysmon.js`, `apps/media/easing_leds.js`).
 - **Native `crypto` Module (`js_crypto.c`, `js_crypto.h`):** Exposed hardware RNG + `mbedtls` primitives (`randomBytes`, `randomUUID`, `randomFloat`, `randomInt`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` w/ URL-safe mode, `aesEncrypt`/`Decrypt` AES-GCM, and `totp`), updated `apps/visuals/cube3d.js` with `IMU+MAG` orientation + tare, and added 3 crypto examples (`apps/tools/totp.js`, `apps/tools/cryptobench.js`, `apps/web/jwtdemo.js`).
+- **Dynamic Native C Modules & Full Firmware Symbol Exports (`js_native.c`, `native_modules/`):** Added `loadNative()` ELF loader (`espressif/elf_loader`), exported all firmware hardware/OS/QuickJS/math/RTOS C APIs + `CONFIG_ELF_LOADER_ESPIDF_SYMBOLS` / `LIBC_SYMBOLS`, built `lib/{fire,life,mandelbrot,ulab_native,hb_car}.elf`, fixed `IDLE0` `task_wdt` (`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n`), and fixed `apps/main.js` folder-enter `aPress` scope & button release guard.
+- **BLE GATT Client & HB-R4304 RC Car Controller (`js_ble.c`, `apps/tools/hb_car.js`, `native_modules/hb_car.c`):** Added NimBLE GATT characteristic discovery, `write`/`read`/`subscribe`/`notifications`, fixed `scan_itvl`/`scan_window` (`rc=530`), and built a smooth IMU-tilt & button RC car controller (`lib/hb_car.elf`) with IMU zeroing and Start/Stop safety toggle.
 
 ### Pending Roadmap
-Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #3 `esp-dsp` through #10 `sqlite3`, plus `js_audio.c` WAV recorder pacing fix).
+Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4 UX gestures through #16 `sqlite3`, plus `js_audio.c` WAV recorder pacing fix).
 

@@ -2,7 +2,7 @@
 //
 // Buttons: hold B 1s = return to menu
 
-var fire = loadNative("fire.elf");
+var fire = loadNative("lib/fire.elf");
 var fpsFrames = 0, lastFpsMs = m5stack.millis(), fps = 0;
 
 display.clear(0x0000);

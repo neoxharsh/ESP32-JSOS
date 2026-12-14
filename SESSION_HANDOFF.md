@@ -39,9 +39,9 @@
   - Fixed httpd upload stack (`8192`) & `%2F` URL decoding; added `POST /api/eval` (`js_repl_eval_sync`), PackBits16 RLE `/api/screen?fmt=rle`, full-viewport collapsible/resizable/shiftable Web IDE with folder tree, autocomplete, syntax highlight, REPL & live logs.
 - [x] **Roadmap #1 — ES6 Module Loader (`/storage/lib/` & `/sd/lib/`):** `JS_SetModuleLoaderFunc` in `js_app_loader.c`, `m5stack-quickjs/lib/{math.js,ui.js}`, Web IDE `lib/` workspace view, examples: `apps/visuals/cube3d.js` (`IMU+MAG` orientation + auto-spin), `apps/tools/sysmon.js`, `apps/media/easing_leds.js`.
 - [x] **Roadmap #2 — Native `crypto` Module (`js_crypto.c`, `mbedtls` + hardware RNG):** `randomBytes`, `randomUUID`, `randomFloat`, `randomInt`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` (standard + URL-safe), `aesEncrypt`/`Decrypt` (AES-128/192/256-GCM), `totp` (RFC 6238); examples: `apps/tools/cryptobench.js` (7/7 KAT PASS), `apps/tools/totp.js`, `apps/web/jwtdemo.js`.
+- [x] **Roadmap #3 — BLE Car Control Implementation (`js_ble.c` GATT Client + `apps/tools/hb_car.js` + `lib/hb_car.elf`):** Added NimBLE GATT characteristic discovery, `write`/`read`/`subscribe`/`notifications`, `scan_itvl`/`scan_window` connect fix (`rc=530`), full firmware native symbol exports in `js_native.c` (`m5stack-quickjs/native_modules/README.md`), and the HB-R4304 RC car controller with native 2-stage smoothed IMU steering, tare/zero, and Start/Stop safety toggle.
 
 ### Pending (Next Items — Ask User Before Starting Each)
-- [ ] **Roadmap #3 — BLE Car Control Implementation (`js_ble.c` GATT Client + Controller Apps):** Extend `ble` with GATT service/characteristic discovery, `write(uuid, data, noResp?)`, `read(uuid)`, `subscribe(uuid, cb)` (NimBLE central), plus a BLE RC Car controller app (supporting both 3-button driving and IMU tilt-wheel steering + throttle, paired with Web/REPL diagnostics).
 - [ ] **Roadmap #4 — Enhanced 3-Button + IMU UX (`lib/gestures.js` + `ui.js` Softkey Bar):** Reusable tap / double-tap / long-hold / auto-repeat / 2-button chord (`A+C`) detector, aligned 3-column bottom softkey labels above buttons A/B/C, hold-to-scrub IMU tilt slider, and IMU shake detector + examples.
 - [ ] **Roadmap #5 — IMU + Mag Sand Simulator with NeoPixel Lights (`apps/visuals/sand.js`):** Falling-sand physics driven by IMU accelerometer tilt (`ax`, `ay`), magnetometer (`mag.read()`) swirl/attraction, and crypto randomness, lighting up the side NeoPixel bars dynamically as sand shifts and piles near edges.
 - [ ] **Roadmap #6 — Bouncing Ball with Directional NeoPixel Wall Impact (`apps/visuals/ball.js` / `balls.js`):** Highlight the specific side NeoPixel LEDs corresponding to where the ball strikes the left/right/top/bottom walls (with decay fade) when bouncing.
@@ -406,6 +406,16 @@ sent, DAC tone sent (audibility unconfirmed).
 - Calendar/netclock: persist last-set time in NVS (survive reboot w/o Wi-Fi).
 - Mag: rotate-to-calibrate hard/soft-iron helper.
 - Web UI: file download (read endpoints exist in spirit; /api/download missing).
+
+
+---
+
+## Dec 14 2026 — Dynamic Native ELF Modules (`loadNative`)
+
+* Added `espressif/elf_loader` (`main/js_native.c`, `main/js_native.h`) with `CONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT=y` and `CONFIG_ELF_LOADER_LOAD_PSRAM=y` (plus `CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y` and `CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y` for IRAM headroom).
+* Built & uploaded native `.elf` modules to `/storage/`: `fire.elf`, `mandelbrot.elf`, `life.elf`, `ulab_native.elf`.
+* Updated `apps/visuals/fire.js`, `apps/visuals/fractal.js`, and `apps/visuals/life.js` to use `loadNative(...)`.
+* Fixed `apps/main.js` folder-enter bounce (`waitARelease`) so pressing `A` to open a folder no longer immediately launches the first app.
 
 
 ---

@@ -15,8 +15,12 @@
 #ifndef JS_IMU_H
 #define JS_IMU_H
 
+#include <stdbool.h>
 #include "quickjs.h"
 
 void js_imu_init(JSContext *ctx);
+bool js_imu_setup_raw(int addr);
+bool js_imu_read_raw(float *ax, float *ay, float *az,
+                     float *gx, float *gy, float *gz, float *temp);
 
 #endif /* JS_IMU_H */

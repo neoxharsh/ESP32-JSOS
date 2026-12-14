@@ -32,5 +32,8 @@ void js_neopixel_init(JSContext *ctx);
  * frame — by design. */
 bool js_np_web_set(int r, int g, int b);
 bool js_np_web_off(void);
+bool js_np_set_pixel_raw(int idx, int r, int g, int b);
+bool js_np_fill_raw(int r, int g, int b);
+bool js_np_show_raw(void);
 
 #endif /* JS_NEOPIXEL_H */

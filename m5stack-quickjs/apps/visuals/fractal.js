@@ -3,7 +3,7 @@
 // Buttons:  B = zoom in (x1.6)   C = zoom out   A = next preset view
 //           hold B 1s = return to menu
 
-var mandel = loadNative("mandelbrot.elf");
+var mandel = loadNative("lib/mandelbrot.elf");
 
 var PRESETS = [
     { cx: -0.5,    cy: 0.0,    scale: 3.2,   name: "full set" },

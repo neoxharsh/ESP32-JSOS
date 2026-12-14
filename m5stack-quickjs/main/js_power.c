@@ -66,18 +66,28 @@ static JSValue js_power_status(JSContext *ctx, JSValueConst this_val, int argc, 
     return obj;
 }
 
-static JSValue js_power_level(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+int js_power_battery_level(void)
 {
     uint8_t rl = 0;
-    if (!ip5306_read(IP5306_REG_LEVEL, &rl)) return JS_NewInt32(ctx, -1);
-    return JS_NewInt32(ctx, ip5306_level_from_raw(rl));
+    if (!ip5306_read(IP5306_REG_LEVEL, &rl)) return -1;
+    return ip5306_level_from_raw(rl);
+}
+
+bool js_power_charging(void)
+{
+    uint8_t r0 = 0;
+    if (!ip5306_read(IP5306_REG_READ0, &r0)) return false;
+    return (r0 & IP5306_CHARGING_BIT) != 0;
+}
+
+static JSValue js_power_level(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return JS_NewInt32(ctx, js_power_battery_level());
 }
 
 static JSValue js_power_is_charging(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    uint8_t r0 = 0;
-    if (!ip5306_read(IP5306_REG_READ0, &r0)) return JS_FALSE;
-    return JS_NewBool(ctx, (r0 & IP5306_CHARGING_BIT) != 0);
+    return JS_NewBool(ctx, js_power_charging());
 }
 
 static JSValue js_power_is_full(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)

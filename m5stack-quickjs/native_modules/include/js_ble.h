@@ -19,8 +19,14 @@
 #ifndef JS_BLE_H
 #define JS_BLE_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "quickjs.h"
 
 void js_ble_init(JSContext *ctx);
+bool js_ble_connected(void);
+bool js_ble_gatt_ready(void);
+int js_ble_write_raw(const char *uuid_str, const uint8_t *data, size_t len, bool no_resp);
 
 #endif /* JS_BLE_H */

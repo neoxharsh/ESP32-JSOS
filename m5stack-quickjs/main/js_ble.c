@@ -16,6 +16,8 @@
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
 #include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "host/ble_uuid.h"
 #include "host/ble_store.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
@@ -52,6 +54,36 @@ static uint16_t s_conn_handle = 0;
 static ble_result_t s_results[BLE_MAX_RESULTS];
 static int s_num_results = 0;
 static SemaphoreHandle_t s_lock = NULL;
+
+/* GATT client state */
+#define BLE_MAX_CHARS 32
+#define BLE_MAX_NOTIFS 16
+
+typedef struct {
+    ble_uuid_any_t uuid;
+    uint16_t val_handle;
+    uint16_t def_handle;
+    uint8_t properties;
+} ble_char_t;
+
+typedef struct {
+    uint16_t handle;
+    uint8_t data[64];
+    uint8_t len;
+} ble_notif_t;
+
+static ble_char_t s_chars[BLE_MAX_CHARS];
+static int s_num_chars = 0;
+static bool s_discovering = false;
+static bool s_discovered = false;
+
+static uint8_t s_read_buf[128];
+static int s_read_len = 0;
+static int s_read_status = -1; /* -1 = idle/pending, 0 = ok, >0 = err */
+
+static ble_notif_t s_notifs[BLE_MAX_NOTIFS];
+static int s_notif_head = 0;
+static int s_notif_tail = 0;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -98,6 +130,87 @@ static void adv_name(const uint8_t *data, int len, char *out, size_t outsz)
     }
 }
 
+static int parse_uuid(const char *s, ble_uuid_any_t *out)
+{
+    if (!s || !s[0]) return -1;
+    size_t len = strlen(s);
+    /* 16-bit UUID like "ae01" or "0xae01" */
+    if (len <= 6) {
+        unsigned int v = 0;
+        if (sscanf(s, "0x%x", &v) == 1 || sscanf(s, "0X%x", &v) == 1 || sscanf(s, "%x", &v) == 1) {
+            if (v <= 0xFFFF) {
+                out->u.type = BLE_UUID_TYPE_16;
+                out->u16.value = (uint16_t)v;
+                return 0;
+            }
+        }
+    }
+    if (ble_uuid_from_str(out, s) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+static ble_char_t *find_char_by_uuid(const ble_uuid_any_t *target)
+{
+    for (int i = 0; i < s_num_chars; i++) {
+        if (ble_uuid_cmp(&s_chars[i].uuid.u, &target->u) == 0) {
+            return &s_chars[i];
+        }
+        /* Also match 16-bit UUID against 128-bit Bluetooth Base UUID */
+        if (target->u.type == BLE_UUID_TYPE_16 && s_chars[i].uuid.u.type == BLE_UUID_TYPE_128) {
+            uint16_t v = target->u16.value;
+            const uint8_t *b = s_chars[i].uuid.u128.value;
+            if (b[12] == (v & 0xFF) && b[13] == ((v >> 8) & 0xFF) && b[14] == 0 && b[15] == 0) {
+                return &s_chars[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+static int on_disc_chr(uint16_t conn_handle, const struct ble_gatt_error *error,
+                       const struct ble_gatt_chr *chr, void *arg)
+{
+    if (error->status == 0 && chr != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_num_chars < BLE_MAX_CHARS) {
+            s_chars[s_num_chars].uuid = chr->uuid;
+            s_chars[s_num_chars].val_handle = chr->val_handle;
+            s_chars[s_num_chars].def_handle = chr->def_handle;
+            s_chars[s_num_chars].properties = chr->properties;
+            s_num_chars++;
+        }
+        xSemaphoreGive(s_lock);
+    } else if (error->status == BLE_HS_EDONE) {
+        s_discovering = false;
+        s_discovered = true;
+        ESP_LOGI(TAG, "GATT discovery complete: %d characteristics", s_num_chars);
+    } else {
+        s_discovering = false;
+        ESP_LOGW(TAG, "GATT discovery error: %d", error->status);
+    }
+    return 0;
+}
+
+static int on_gatt_read(uint16_t conn_handle, const struct ble_gatt_error *error,
+                        struct ble_gatt_attr *attr, void *arg)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (error->status == 0 && attr && attr->om) {
+        uint16_t len = OS_MBUF_PKTLEN(attr->om);
+        if (len > sizeof(s_read_buf)) len = sizeof(s_read_buf);
+        os_mbuf_copydata(attr->om, 0, len, s_read_buf);
+        s_read_len = len;
+        s_read_status = 0;
+    } else {
+        s_read_len = 0;
+        s_read_status = error->status ? error->status : 1;
+    }
+    xSemaphoreGive(s_lock);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* GAP event callback (runs in the NimBLE host task)                   */
 /* ------------------------------------------------------------------ */
@@ -140,7 +253,17 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             s_connected = true;
             s_conn_handle = event->connect.conn_handle;
-            ESP_LOGI(TAG, "connected (handle %d)", s_conn_handle);
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_num_chars = 0;
+            s_discovered = false;
+            s_discovering = true;
+            xSemaphoreGive(s_lock);
+            ESP_LOGI(TAG, "connected (handle %d), discovering GATT...", s_conn_handle);
+            int rc = ble_gattc_disc_all_chrs(s_conn_handle, 1, 0xFFFF, on_disc_chr, NULL);
+            if (rc != 0) {
+                s_discovering = false;
+                ESP_LOGW(TAG, "ble_gattc_disc_all_chrs failed: %d", rc);
+            }
         } else {
             ESP_LOGW(TAG, "connect failed (status %d)", event->connect.status);
         }
@@ -148,8 +271,27 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         s_connected = false;
         s_conn_handle = 0;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_num_chars = 0;
+        s_discovering = false;
+        s_discovered = false;
+        xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "disconnected (reason %d)", event->disconnect.reason);
         break;
+    case BLE_GAP_EVENT_NOTIFY_RX: {
+        uint16_t len = OS_MBUF_PKTLEN(event->notify_rx.om);
+        if (len > 64) len = 64;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        int next = (s_notif_head + 1) % BLE_MAX_NOTIFS;
+        if (next != s_notif_tail) {
+            s_notifs[s_notif_head].handle = event->notify_rx.attr_handle;
+            s_notifs[s_notif_head].len = (uint8_t)len;
+            os_mbuf_copydata(event->notify_rx.om, 0, len, s_notifs[s_notif_head].data);
+            s_notif_head = next;
+        }
+        xSemaphoreGive(s_lock);
+        break;
+    }
     default:
         break;
     }
@@ -207,6 +349,7 @@ static bool ble_stack_up(void)
     ble_svc_gap_device_name_set("M5JSOS");
     ble_store_config_init();
     nimble_port_freertos_init(ble_host_task);
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);
 
     s_inited = true;
     ESP_LOGI(TAG, "BLE stack starting...");
@@ -230,7 +373,7 @@ static JSValue js_ble_ready(JSContext *ctx, JSValueConst this_val, int argc, JSV
 static JSValue js_ble_start_scan(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     if (argc >= 1) {
-        int ms;
+        int32_t ms = 0;
         if (JS_ToInt32(ctx, &ms, argv[0]) || ms < 0)
             return JS_ThrowTypeError(ctx, "ble.startScan(ms?)");
         s_scan_duration_ms = ms;
@@ -239,6 +382,11 @@ static JSValue js_ble_start_scan(JSContext *ctx, JSValueConst this_val, int argc
     }
 
     if (!ble_stack_up()) return JS_FALSE;
+
+    if (ble_gap_disc_active()) {
+        ble_gap_disc_cancel();
+        s_scanning = false;
+    }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_num_results = 0;
@@ -288,6 +436,7 @@ static JSValue js_ble_scan_results(JSContext *ctx, JSValueConst this_val, int ar
     for (int i = 0; i < n; i++) {
         JSValue o = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, o, "address", JS_NewString(ctx, tmp[i].addr));
+        JS_SetPropertyStr(ctx, o, "addrType", JS_NewInt32(ctx, tmp[i].addr_type));
         JS_SetPropertyStr(ctx, o, "rssi", JS_NewInt32(ctx, tmp[i].rssi));
         JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, tmp[i].name));
         JS_SetPropertyUint32(ctx, arr, (uint32_t)i, o);
@@ -324,11 +473,29 @@ static JSValue js_ble_connect(JSContext *ctx, JSValueConst this_val, int argc, J
     if (s_connected)
         return JS_ThrowTypeError(ctx, "already connected — ble.disconnect() first");
 
+    if (argc >= 2) {
+        int32_t at = 0;
+        if (JS_ToInt32(ctx, &at, argv[1]) == 0 && (at == 0 || at == 1)) {
+            addr.type = (uint8_t)at;
+        }
+    }
+    if (ble_gap_disc_active()) {
+        ble_gap_disc_cancel();
+        s_scanning = false;
+    }
+    if (ble_gap_conn_active()) {
+        ble_gap_conn_cancel();
+    }
+
     struct ble_gap_conn_params cp = {
-        .itvl_min = 24, .itvl_max = 40, .latency = 0, .supervision_timeout = 100,
+        .scan_itvl = 16, .scan_window = 16,
+        .itvl_min = 12, .itvl_max = 24, .latency = 0, .supervision_timeout = 400,
+        .min_ce_len = 0, .max_ce_len = 0,
     };
-    if (ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &addr, 5000, &cp, ble_gap_event, NULL) != 0) {
-        return JS_ThrowTypeError(ctx, "ble_gap_connect failed");
+    int gap_rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &addr, 5000, &cp, ble_gap_event, NULL);
+    if (gap_rc != 0) {
+        ESP_LOGW(TAG, "ble_gap_connect failed rc=%d (addr_type=%d)", gap_rc, addr.type);
+        return JS_ThrowTypeError(ctx, "ble_gap_connect failed (%d)", gap_rc);
     }
     return JS_TRUE;
 }
@@ -351,7 +518,225 @@ static JSValue js_ble_status(JSContext *ctx, JSValueConst this_val, int argc, JS
     else if (s_ready)     state = "ready";
     JS_SetPropertyStr(ctx, o, "state", JS_NewString(ctx, state));
     JS_SetPropertyStr(ctx, o, "address", JS_NewString(ctx, s_connected ? s_conn_addr : ""));
+    JS_SetPropertyStr(ctx, o, "discovered", JS_NewBool(ctx, s_discovered));
+    JS_SetPropertyStr(ctx, o, "discovering", JS_NewBool(ctx, s_discovering));
+    JS_SetPropertyStr(ctx, o, "chars", JS_NewInt32(ctx, s_num_chars));
     return o;
+}
+
+static JSValue js_ble_discovery_busy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return JS_NewBool(ctx, s_discovering);
+}
+
+static JSValue js_ble_characteristics(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSValue arr = JS_NewArray(ctx);
+    char ubuf[BLE_UUID_STR_LEN];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < s_num_chars; i++) {
+        JSValue o = JS_NewObject(ctx);
+        ble_uuid_to_str(&s_chars[i].uuid.u, ubuf);
+        JS_SetPropertyStr(ctx, o, "uuid", JS_NewString(ctx, ubuf));
+        JS_SetPropertyStr(ctx, o, "handle", JS_NewInt32(ctx, s_chars[i].val_handle));
+        JS_SetPropertyStr(ctx, o, "properties", JS_NewInt32(ctx, s_chars[i].properties));
+        JS_SetPropertyUint32(ctx, arr, i, o);
+    }
+    xSemaphoreGive(s_lock);
+    return arr;
+}
+
+bool js_ble_connected(void)
+{
+    return s_connected;
+}
+
+bool js_ble_gatt_ready(void)
+{
+    return s_connected && s_discovered;
+}
+
+int js_ble_write_raw(const char *uuid_str, const uint8_t *data, size_t len, bool no_resp)
+{
+    if (!s_connected || !uuid_str || !data) return -1;
+    ble_uuid_any_t target;
+    if (parse_uuid(uuid_str, &target) != 0) return -2;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ble_char_t *chr = find_char_by_uuid(&target);
+    uint16_t val_handle = chr ? chr->val_handle : 0;
+    xSemaphoreGive(s_lock);
+
+    if (!val_handle) return -3;
+    if (no_resp) {
+        return ble_gattc_write_no_rsp_flat(s_conn_handle, val_handle, data, len);
+    }
+    return ble_gattc_write_flat(s_conn_handle, val_handle, data, len, NULL, NULL);
+}
+
+static JSValue js_ble_write(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 2) return JS_ThrowTypeError(ctx, "ble.write(uuid, data, noResp?)");
+    if (!s_connected) return JS_ThrowTypeError(ctx, "ble not connected");
+
+    const char *uuid_str = JS_ToCString(ctx, argv[0]);
+    if (!uuid_str) return JS_EXCEPTION;
+    ble_uuid_any_t target;
+    int prc = parse_uuid(uuid_str, &target);
+    JS_FreeCString(ctx, uuid_str);
+    if (prc != 0) return JS_ThrowTypeError(ctx, "ble.write: invalid UUID");
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ble_char_t *chr = find_char_by_uuid(&target);
+    uint16_t val_handle = chr ? chr->val_handle : 0;
+    uint8_t props = chr ? chr->properties : 0;
+    xSemaphoreGive(s_lock);
+
+    if (!val_handle) return JS_ThrowTypeError(ctx, "ble.write: characteristic not found");
+
+    uint8_t stack_buf[128];
+    const uint8_t *data_ptr = NULL;
+    size_t data_len = 0;
+    bool free_str = false;
+    const char *str_ptr = NULL;
+
+    size_t offset = 0, byte_len = 0, bpe = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[1], &offset, &byte_len, &bpe);
+    if (!JS_IsException(ab)) {
+        size_t ab_size = 0;
+        uint8_t *raw = JS_GetArrayBuffer(ctx, &ab_size, ab);
+        if (raw && offset + byte_len <= ab_size) {
+            data_ptr = raw + offset;
+            data_len = byte_len;
+        }
+        JS_FreeValue(ctx, ab);
+    } else {
+        /* Clear exception from JS_GetTypedArrayBuffer */
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        size_t ab_size = 0;
+        uint8_t *raw = JS_GetArrayBuffer(ctx, &ab_size, argv[1]);
+        if (raw) {
+            data_ptr = raw;
+            data_len = ab_size;
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            if (JS_IsArray(ctx, argv[1])) {
+                JSValue len_v = JS_GetPropertyStr(ctx, argv[1], "length");
+                uint32_t arr_len = 0;
+                JS_ToUint32(ctx, &arr_len, len_v);
+                JS_FreeValue(ctx, len_v);
+                if (arr_len > sizeof(stack_buf)) arr_len = sizeof(stack_buf);
+                for (uint32_t i = 0; i < arr_len; i++) {
+                    JSValue el = JS_GetPropertyUint32(ctx, argv[1], i);
+                    int32_t iv = 0;
+                    JS_ToInt32(ctx, &iv, el);
+                    JS_FreeValue(ctx, el);
+                    stack_buf[i] = (uint8_t)(iv & 0xFF);
+                }
+                data_ptr = stack_buf;
+                data_len = arr_len;
+            } else if (JS_IsString(argv[1])) {
+                str_ptr = JS_ToCStringLen(ctx, &data_len, argv[1]);
+                data_ptr = (const uint8_t *)str_ptr;
+                free_str = true;
+            }
+        }
+    }
+
+    if (!data_ptr) return JS_ThrowTypeError(ctx, "ble.write: data must be Uint8Array, ArrayBuffer, Array, or string");
+
+    bool no_resp = (argc >= 3) ? JS_ToBool(ctx, argv[2])
+                               : ((props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) && !(props & BLE_GATT_CHR_PROP_WRITE));
+
+    int rc;
+    if (no_resp) {
+        rc = ble_gattc_write_no_rsp_flat(s_conn_handle, val_handle, data_ptr, data_len);
+    } else {
+        rc = ble_gattc_write_flat(s_conn_handle, val_handle, data_ptr, data_len, NULL, NULL);
+    }
+
+    if (free_str && str_ptr) JS_FreeCString(ctx, str_ptr);
+    return JS_NewBool(ctx, rc == 0);
+}
+
+static JSValue js_ble_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 1) return JS_ThrowTypeError(ctx, "ble.read(uuid)");
+    if (!s_connected) return JS_ThrowTypeError(ctx, "ble not connected");
+
+    const char *uuid_str = JS_ToCString(ctx, argv[0]);
+    if (!uuid_str) return JS_EXCEPTION;
+    ble_uuid_any_t target;
+    int prc = parse_uuid(uuid_str, &target);
+    JS_FreeCString(ctx, uuid_str);
+    if (prc != 0) return JS_ThrowTypeError(ctx, "ble.read: invalid UUID");
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ble_char_t *chr = find_char_by_uuid(&target);
+    uint16_t val_handle = chr ? chr->val_handle : 0;
+    s_read_status = -1;
+    s_read_len = 0;
+    xSemaphoreGive(s_lock);
+
+    if (!val_handle) return JS_ThrowTypeError(ctx, "ble.read: characteristic not found");
+
+    int rc = ble_gattc_read(s_conn_handle, val_handle, on_gatt_read, NULL);
+    return JS_NewBool(ctx, rc == 0);
+}
+
+static JSValue js_ble_read_result(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int st = s_read_status;
+    int len = s_read_len;
+    uint8_t tmp[128];
+    if (st == 0 && len > 0) memcpy(tmp, s_read_buf, len);
+    xSemaphoreGive(s_lock);
+
+    if (st != 0) return JS_NULL;
+    return JS_NewArrayBufferCopy(ctx, tmp, len);
+}
+
+static JSValue js_ble_subscribe(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 1) return JS_ThrowTypeError(ctx, "ble.subscribe(uuid)");
+    if (!s_connected) return JS_ThrowTypeError(ctx, "ble not connected");
+
+    const char *uuid_str = JS_ToCString(ctx, argv[0]);
+    if (!uuid_str) return JS_EXCEPTION;
+    ble_uuid_any_t target;
+    int prc = parse_uuid(uuid_str, &target);
+    JS_FreeCString(ctx, uuid_str);
+    if (prc != 0) return JS_ThrowTypeError(ctx, "ble.subscribe: invalid UUID");
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ble_char_t *chr = find_char_by_uuid(&target);
+    uint16_t val_handle = chr ? chr->val_handle : 0;
+    xSemaphoreGive(s_lock);
+
+    if (!val_handle) return JS_ThrowTypeError(ctx, "ble.subscribe: characteristic not found");
+
+    /* Write 0x0001 to CCCD (standard handle + 1) */
+    uint8_t cccd[2] = {0x01, 0x00};
+    int rc = ble_gattc_write_flat(s_conn_handle, val_handle + 1, cccd, 2, NULL, NULL);
+    return JS_NewBool(ctx, rc == 0);
+}
+
+static JSValue js_ble_notifications(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSValue arr = JS_NewArray(ctx);
+    int idx = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    while (s_notif_tail != s_notif_head) {
+        ble_notif_t *n = &s_notifs[s_notif_tail];
+        JSValue o = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, o, "handle", JS_NewInt32(ctx, n->handle));
+        JS_SetPropertyStr(ctx, o, "data", JS_NewArrayBufferCopy(ctx, n->data, n->len));
+        JS_SetPropertyUint32(ctx, arr, idx++, o);
+        s_notif_tail = (s_notif_tail + 1) % BLE_MAX_NOTIFS;
+    }
+    xSemaphoreGive(s_lock);
+    return arr;
 }
 
 void js_ble_init(JSContext *ctx)
@@ -365,9 +750,16 @@ void js_ble_init(JSContext *ctx)
         JS_CFUNC_DEF("scanBusy",    0, js_ble_scan_busy),
         JS_CFUNC_DEF("stopScan",    0, js_ble_stop_scan),
         JS_CFUNC_DEF("scanResults", 0, js_ble_scan_results),
-        JS_CFUNC_DEF("connect",     1, js_ble_connect),
-        JS_CFUNC_DEF("disconnect",  0, js_ble_disconnect),
-        JS_CFUNC_DEF("status",      0, js_ble_status),
+        JS_CFUNC_DEF("connect",         2, js_ble_connect),
+        JS_CFUNC_DEF("disconnect",      0, js_ble_disconnect),
+        JS_CFUNC_DEF("status",          0, js_ble_status),
+        JS_CFUNC_DEF("discoveryBusy",   0, js_ble_discovery_busy),
+        JS_CFUNC_DEF("characteristics", 0, js_ble_characteristics),
+        JS_CFUNC_DEF("write",           3, js_ble_write),
+        JS_CFUNC_DEF("read",            1, js_ble_read),
+        JS_CFUNC_DEF("readResult",      0, js_ble_read_result),
+        JS_CFUNC_DEF("subscribe",       1, js_ble_subscribe),
+        JS_CFUNC_DEF("notifications",   0, js_ble_notifications),
     };
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 

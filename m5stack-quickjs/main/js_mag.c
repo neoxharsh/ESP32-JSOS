@@ -126,6 +126,12 @@ static esp_err_t mag_read_raw(int16_t *x, int16_t *y, int16_t *z)
     return ESP_OK;
 }
 
+bool js_mag_read_raw(int16_t *x, int16_t *y, int16_t *z)
+{
+    if (!s_addr || !x || !y || !z) return false;
+    return mag_read_raw(x, y, z) == ESP_OK;
+}
+
 static JSValue js_mag_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     if (!s_addr) return JS_ThrowTypeError(ctx, "mag not initialized — call mag.setup()");
