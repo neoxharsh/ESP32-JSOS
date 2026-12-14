@@ -658,6 +658,29 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 
 ---
 
+## Dynamic Native C Modules (`loadNative`)
+
+The base firmware includes `espressif/elf_loader` (`main/js_native.c`, `main/js_native.h`) so compiled Xtensa `.elf` modules in `/storage/` can be loaded at runtime from JS without reflashing the firmware:
+
+```js
+const fire = loadNative("fire.elf");   // elf_loader prepends /storage/
+m5stack.setLoop(() => fire.step());
+```
+
+### Headers & Build
+* **Local headers:** Copied to `m5stack-quickjs/native_modules/include/` (`quickjs.h`, `js_display.h`, `compat.h`) for easy reference.
+* **Build a module:** `./m5stack-quickjs/native_modules/build_module.sh <source.c>`
+  * Compiles with `xtensa-esp32-elf-gcc -mlongcalls -fno-common -fPIC -O2 -shared -nostdlib -e js_init_module`.
+  * **Important:** Avoid `double` soft-float helpers (`__floatsidf`, `__truncdfsf2`, `__divsf3`); use single-precision `float` (ESP32 hardware FPU) + `JS_ToInt32` fixed-point/micro-units, and replace runtime `float` division with compile-time constant multiplication.
+* **Upload to device:** `curl -X POST "http://m5fire.local/api/upload?name=my_mod.elf" --data-binary @my_mod.elf`
+
+### Exported Symbols (`main/js_native.c`)
+* **QuickJS Core:** `JS_NewCFunction2`, `JS_SetPropertyStr`, `JS_GetPropertyStr`, `JS_NewObject`, `JS_NewArray`, `JS_ToInt32`, `JS_ToFloat64`, `JS_ToCStringLen2`, `JS_FreeCString`, `JS_NewString`, `JS_ThrowTypeError`, `JS_ThrowRangeError`, `JS_GetRuntime`, `JS_FreeValue`, `JS_DupValue`, `JS_NewInt32`, `JS_NewFloat64`, `JS_NewBool`, `js_malloc`, `js_free`, `js_realloc`
+* **Display & Framebuffer:** `js_display_framebuffer()`, `js_display_width()`, `js_display_height()`, `js_display_hw_flush()`
+* **Included modules:** `fire.elf`, `mandelbrot.elf`, `life.elf`, `ulab_native.elf`, `hello_native.elf`
+
+---
+
 ## 9. Changelog & Pending Work
 
 ### Completed on `main`
@@ -680,19 +703,3 @@ printf 'm5stack.memInfo()\nexit\n' | nc -w 2 m5fire.local 3333
 ### Pending Roadmap
 Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #3 `esp-dsp` through #10 `sqlite3`, plus `js_audio.c` WAV recorder pacing fix).
 
-
----
-
-## Dynamic Native C Modules (`loadNative`)
-
-The base firmware includes `espressif/elf_loader` (`main/js_native.c`, `main/js_native.h`) so compiled Xtensa `.elf` modules in `/storage/` can be loaded at runtime from JS without reflashing the firmware:
-
-```js
-const fire = loadNative("fire.elf");   // elf_loader prepends /storage/
-m5stack.setLoop(() => fire.step());
-```
-
-* **Build a module:** `./m5stack-quickjs/native_modules/build_module.sh <source.c>`
-  (Note: avoid `double` soft-float helpers like `__floatsidf`, `__truncdfsf2`, `__divsf3`; use `float` FPU + `JS_ToInt32` fixed-point/micro-units.)
-* **Upload to device:** `curl -X POST "http://m5fire.local/api/upload?name=my_mod.elf" --data-binary @my_mod.elf`
-* **Included modules:** `fire.elf`, `mandelbrot.elf`, `life.elf`, `ulab_native.elf`, `hello_native.elf`.
