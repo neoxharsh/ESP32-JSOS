@@ -1,44 +1,76 @@
-// balls.js — bouncing balls you steer by TILTING the Fire (IMU gravity)
+// balls.js — Bouncing balls steered by IMU gravity + directional NeoPixel impacts
 //
 // Buttons:  A = add ball (max 24)   C = reset   hold B = menu
-//
-// The IMU's accelerometer becomes the gravity vector: tilt right and the
-// balls roll right. Ball-ball collisions are included. This doubles as a
-// live IMU demo — watch the accel readout change as you tilt.
+
+import { clamp } from "math";
+import { drawHeader, drawFooter, rgb565 } from "ui";
+import { createWallImpact } from "led_impact";
 
 var imuOk = false;
 try { imuOk = imu.setup(); } catch (e) { imuOk = false; }
 
+var impact = createWallImpact({ brightness: 150, tau: 0.16 });
+
 // Sign tuning if the balls steer the wrong way on your unit:
 var GX = 1, GY = -1;
 
+var LEFT = 7, RIGHT = 313, TOP = 27, BOT = 216;
+var MIN_IMPACT_V = 22;   // skip LED flash when balls settle quietly against a wall
+
 var MAXB = 24;
-var bx = [], by = [], bvx = [], bvy = [], br = [], bc = [];
-var COLORS = [0xF800, 0x07E0, 0x001F, 0xFFE0, 0xF81F, 0x07FF, 0xFD20, 0x9AFC];
+var bx = [], by = [], bvx = [], bvy = [], br = [], brgb = [], bc565 = [];
+var PALETTE = [
+    [255, 45,  45 ],
+    [40,  245, 95 ],
+    [55,  145, 255],
+    [255, 225, 30 ],
+    [255, 55,  225],
+    [35,  240, 255],
+    [255, 145, 25 ],
+    [165, 195, 255]
+];
 var last = m5stack.millis();
+var wallFlash = { left: 0, right: 0, top: 0, bottom: 0 };
 
 function addBall() {
     if (bx.length >= MAXB) return;
-    bx.push(20 + Math.random() * 280);
+    var col = PALETTE[bx.length % PALETTE.length];
+    bx.push(24 + Math.random() * 272);
     by.push(40 + Math.random() * 120);
-    bvx.push((Math.random() - 0.5) * 60);
-    bvy.push((Math.random() - 0.5) * 60);
-    br.push(5 + Math.floor(Math.random() * 6));
-    bc.push(COLORS[bx.length % COLORS.length]);
+    bvx.push((Math.random() - 0.5) * 80);
+    bvy.push((Math.random() - 0.5) * 80);
+    br.push(5 + Math.floor(Math.random() * 5));
+    brgb.push(col);
+    bc565.push(rgb565(col[0], col[1], col[2]));
 }
 
 function reset() {
-    bx = []; by = []; bvx = []; bvy = []; br = []; bc = [];
+    bx = []; by = []; bvx = []; bvy = []; br = []; brgb = []; bc565 = [];
     for (var i = 0; i < 8; i++) addBall();
 }
 reset();
 
-var TOP = 30, BOT = 226;      // playfield bounds (below title, above footer)
+function strikeWall(wall, normPos, vel, rgb) {
+    var mag = Math.abs(vel);
+    if (mag < MIN_IMPACT_V) return;
+    var s = clamp(mag / 240, 0.28, 1.0);
+    impact.hit(wall, normPos, rgb[0], rgb[1], rgb[2], s);
+    if (s > wallFlash[wall]) wallFlash[wall] = s;
+}
+
+function drawWallMirrors() {
+    impact.drawArenaFrame(LEFT, TOP, RIGHT, BOT, 0x2124);
+    if (wallFlash.top > 0.15)    display.fillRect(LEFT, TOP, RIGHT - LEFT, 2, 0xFFE0);
+    if (wallFlash.bottom > 0.15) display.fillRect(LEFT, BOT - 2, RIGHT - LEFT, 2, 0xFFE0);
+    if (wallFlash.left > 0.15)   display.fillRect(LEFT, TOP, 2, BOT - TOP, 0x07FF);
+    if (wallFlash.right > 0.15)  display.fillRect(RIGHT - 2, TOP, 2, BOT - TOP, 0x07FF);
+}
 
 function loop() {
     var now = m5stack.millis();
     var dt = (now - last) / 1000;
     last = now;
+    if (dt <= 0) dt = 0.016;
     if (dt > 0.05) dt = 0.05;
 
     if (buttons.wasPressed(0)) addBall();
@@ -54,19 +86,38 @@ function loop() {
         } catch (e) { imuOk = false; }
     }
 
-    // --- physics ---
-    var G = 500;   // px/s^2 per g
+    // --- physics + wall LED impact ---
+    var G = 500;
+    var wSpan = RIGHT - LEFT;
+    var hSpan = BOT - TOP;
     for (var i = 0; i < bx.length; i++) {
         bvx[i] += ax * G * dt;
         bvy[i] += ay * G * dt;
         bx[i] += bvx[i] * dt;
         by[i] += bvy[i] * dt;
+
         var r = br[i];
-        if (bx[i] < r)     { bx[i] = r;     bvx[i] = -bvx[i] * 0.82; }
-        if (bx[i] > 320-r) { bx[i] = 320-r; bvx[i] = -bvx[i] * 0.82; }
-        if (by[i] < TOP+r) { by[i] = TOP+r; bvy[i] = -bvy[i] * 0.82; }
-        if (by[i] > BOT-r) { by[i] = BOT-r; bvy[i] = -bvy[i] * 0.82; }
+        var col = brgb[i];
+        if (bx[i] < LEFT + r) {
+            bx[i] = LEFT + r;
+            strikeWall("left", (by[i] - TOP) / hSpan, bvx[i], col);
+            bvx[i] = Math.abs(bvx[i]) * 0.82;
+        } else if (bx[i] > RIGHT - r) {
+            bx[i] = RIGHT - r;
+            strikeWall("right", (by[i] - TOP) / hSpan, bvx[i], col);
+            bvx[i] = -Math.abs(bvx[i]) * 0.82;
+        }
+        if (by[i] < TOP + r) {
+            by[i] = TOP + r;
+            strikeWall("top", (bx[i] - LEFT) / wSpan, bvy[i], col);
+            bvy[i] = Math.abs(bvy[i]) * 0.82;
+        } else if (by[i] > BOT - r) {
+            by[i] = BOT - r;
+            strikeWall("bottom", (bx[i] - LEFT) / wSpan, bvy[i], col);
+            bvy[i] = -Math.abs(bvy[i]) * 0.82;
+        }
     }
+
     // ball-ball collisions (equal mass elastic-ish)
     for (var i = 0; i < bx.length; i++) {
         for (var j = i + 1; j < bx.length; j++) {
@@ -90,18 +141,26 @@ function loop() {
         }
     }
 
+    var wf = Math.exp(-dt / 0.14);
+    wallFlash.left *= wf;
+    wallFlash.right *= wf;
+    wallFlash.top *= wf;
+    wallFlash.bottom *= wf;
+    impact.update(dt);
+
     // --- draw ---
     display.clear(0x0000);
-    display.setText(10, 6, "Tilt balls (IMU gravity)", 0x07FF);
-    display.drawLine(8, 22, 312, 22, 0x07FF);
+    var hdrRight = imuOk ? ("n:" + bx.length + " " + ax.toFixed(1) + "," + ay.toFixed(1)) : ("NO IMU  n:" + bx.length);
+    drawHeader("TILT BALLS + LED", hdrRight);
+    drawWallMirrors();
+
     for (var i = 0; i < bx.length; i++) {
-        display.fillCircle(Math.round(bx[i]), Math.round(by[i]), br[i], bc[i]);
+        display.fillCircle(Math.round(bx[i]), Math.round(by[i]), br[i], bc565[i]);
     }
-    var axS = ax.toFixed(2), ayS = ay.toFixed(2);
-    display.setText(10, 228, "a: " + axS + " " + ayS + " g   n:" + bx.length, 0x7BEF);
-    if (!imuOk) display.setText(200, 228, "NO IMU", 0xF800);
+
+    drawFooter("A:+Ball (" + bx.length + "/" + MAXB + ")  C:Reset  hold B:Menu");
     display.flush();
 }
 
 m5stack.setLoop(loop);
-console.log("balls started — tilt to steer, A: add, C: reset");
+console.log("balls started — IMU gravity + NeoPixel wall impacts");

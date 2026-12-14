@@ -186,7 +186,8 @@ m5stack.setLoop(function () {
 Built-in `/storage/lib/` starter modules (staged from `m5stack-quickjs/lib/` into `storage.bin`):
 - `math.js`: `clamp`, `lerp`, `mapRange`, `deg2rad`, `rad2deg`, `vec3`, `add3`, `sub3`, `dot3`, `cross3`, `norm3`, `rotX`, `rotY`, `rotZ`, `project3D`, `stats(arr)`, `easeInOutQuad`.
 - `ui.js`: `rgb565(r,g,b)`, `drawHeader(title, right?, bg?, fg?)`, `drawFooter(hint, bg?, fg?)`, `drawBar(x,y,w,h,pct,fg?,bg?,border?)`, `drawSparkline(x,y,w,h,arr,color?,minV?,maxV?)`.
-- Examples: `apps/visuals/cube3d.js`, `apps/tools/sysmon.js`, `apps/media/easing_leds.js`.
+- `led_impact.js`: `createWallImpact(opts)` (`hit`, `update`, `sideColor565`, `drawArenaFrame`, `toggleFlip`, `clear`) for directional M5Stack Fire SK6812 side-bar wall impacts with exponential decay.
+- Examples: `apps/visuals/cube3d.js`, `apps/visuals/ball.js`, `apps/visuals/balls.js`, `apps/tools/sysmon.js`, `apps/media/easing_leds.js`.
 
 ---
 
@@ -229,6 +230,7 @@ Colors are 16-bit RGB565 integers. Built-in constants on `display`:
 | `display.setText(x, y, text, color)` | Draw ASCII string into framebuffer (`\n` advances line). |
 | `display.drawImage(src, x?, y?, maxW?, maxH?, fit?)` | Decode JPEG (baseline/progressive), PNG, BMP, or GIF (`src` = file path, `ArrayBuffer`, or `TypedArray`) and blit into framebuffer -> `{ ok, w, h, drawnW, drawnH, error? }`. |
 | `display.flush()` | Stream PSRAM framebuffer to the LCD over SPI DMA. |
+| `display.flushRect(x, y, w, h)` | Stream only a sub-rectangle `(x, y, w, h)` from PSRAM framebuffer to LCD over SPI DMA (ideal for 30+ FPS partial updates). |
 
 Example:
 ```javascript
@@ -698,8 +700,11 @@ M5OS supports loading compiled Xtensa `.elf` modules from `/storage/` at runtime
 - **Native `crypto` Module (`js_crypto.c`, `js_crypto.h`):** Exposed hardware RNG + `mbedtls` primitives (`randomBytes`, `randomUUID`, `randomFloat`, `randomInt`, `sha256`, `sha1`, `hmacSha256`, `base64Encode`/`Decode` w/ URL-safe mode, `aesEncrypt`/`Decrypt` AES-GCM, and `totp`), updated `apps/visuals/cube3d.js` with `IMU+MAG` orientation + tare, and added 3 crypto examples (`apps/tools/totp.js`, `apps/tools/cryptobench.js`, `apps/web/jwtdemo.js`).
 - **Dynamic Native C Modules & Full Firmware Symbol Exports (`js_native.c`, `native_modules/`):** Added `loadNative()` ELF loader (`espressif/elf_loader`), exported all firmware hardware/OS/QuickJS/math/RTOS C APIs + `CONFIG_ELF_LOADER_ESPIDF_SYMBOLS` / `LIBC_SYMBOLS`, built `lib/{fire,life,mandelbrot,ulab_native,hb_car}.elf`, fixed `IDLE0` `task_wdt` (`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n`), and fixed `apps/main.js` folder-enter `aPress` scope & button release guard.
 - **BLE GATT Client & HB-R4304 RC Car Controller (`js_ble.c`, `apps/tools/hb_car.js`, `native_modules/hb_car.c`):** Added NimBLE GATT characteristic discovery, `write`/`read`/`subscribe`/`notifications`, fixed `scan_itvl`/`scan_window` (`rc=530`), and built a smooth IMU-tilt & button RC car controller (`lib/hb_car.elf`) with IMU zeroing and Start/Stop safety toggle.
-- **Non-blocking Timers & Background Services (`js_timer.c`, `js_service.c`, `web_ui.h`, `js_transfer.c`):** Added `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` drained in `app_loop()`, persistent `service` registry + `/storage/services/*.js` auto-start, `/api/services` HTTP management + Web IDE/Settings UI, `apps/tools/services.js`, `apps/tools/timers_demo.js`, and `services/batt_watch.js`.
+- **Non-blocking Timers & Background Services (`js_timer.c`, `js_service.c`, `web_ui.h`, `js_transfer.c`):** Added `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` drained in `app_loop()`, persistent `service` registry + `/storage/services/*.js` auto-start, `/api/services` HTTP management + Web IDE/Settings UI, `apps/tools/services.js`, `apps/tools/timers_demo.js`, `apps/tools/coop_bench.js`, and `services/batt_watch.js`.
+- **Directional NeoPixel Wall-Impact Visuals (`lib/led_impact.js`, `apps/visuals/ball.js`, `apps/visuals/balls.js`):** Added reusable directional SK6812 wall-impact & exponential decay module (`createWallImpact`) mapping Left/Right/Top/Bottom collisions onto the Fire's 10 side LEDs (`0..4` right, `5..9` left) with velocity-scaled flash, on-screen LED mirrors, and wall-impact glow.
+- **Native IMU + Mag Falling Sand + Water (`js_display.c`, `native_modules/sand.c`, `lib/sand.elf`, `apps/visuals/sand.js`):** Added `display.flushRect(x, y, w, h)` / `js_display_hw_flush_rect(...)` and 32-bit PSRAM copy + double-buffered ping-pong `spi_device_queue_trans` DMA (`36.2 ms` full / `21.7 ms` half), paired with an internal-SRAM full-screen `320x240` (`64x48` grid @ `5x5`, up to `1,250` particles) two-phase Sand + Water + Magnetometer simulator: `Btn A` pours heavy sand (sinks & displaces water upward, darkens when soaked), `Btn C` pours fluid water (levels rapidly, fills air voids underneath sand, seeps into dry sand), `tap B` resets & tares magnet, plus row-band dirty flushes and sand/water-blended side NeoPixels.
+- **Native 2D SPH Fluid Simulator (`native_modules/fluid.c`, `lib/fluid.elf`, `apps/visuals/fluid.js`):** Spatial-hashed double-density relaxation SPH (`260..440` particles, fast inverse square root, internal-SRAM `.bss` `34.5 KB`) rendered as a smoothed `80x60` (`4x4` px) free-surface metaball fluid with wave-crest foam highlights across `320x240`, driven by `360°` IMU gravity, BMM150 swirl, row-band dirty `flushRect`, side NeoPixels, and 4 fluid modes (`Water`, `Lava`, `Plasma`, `Mercury`).
 
 ### Pending Roadmap
-Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4–#8 UX/visuals/DSP and #11–#16, plus `js_audio.c` WAV recorder pacing fix).
+Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4, #7, #8 UX/visuals/DSP and #11–#16, plus `js_audio.c` WAV recorder pacing fix).
 

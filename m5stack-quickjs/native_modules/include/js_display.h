@@ -12,9 +12,10 @@ void js_display_backlight_on(void);
 /* Register display module with QuickJS context */
 void js_display_init(JSContext *ctx);
 
-/* Flush the internal frame buffer to the screen.
+/* Flush the internal frame buffer (or a sub-rectangle) to the screen.
  * Call this once per frame from JS loop(). */
 void js_display_hw_flush(void);
+void js_display_hw_flush_rect(int x, int y, int w, int h);
 
 /* SPI bus handover (microSD support — js_sd.c). While the SD card owns
  * the bus, flush() is a no-op and the panel holds its last frame. */

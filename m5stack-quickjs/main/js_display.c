@@ -43,6 +43,7 @@
 #endif
 
 JSValue js_display_flush(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_display_flush_rect(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 
 /* LCD pin map + timing (proven on M5Stack Fire) */
 #define PIN_NUM_MOSI 23
@@ -390,25 +391,77 @@ void js_display_hw_init(void)
  * internal-RAM DMA bounce buffer. RAMWR auto-increments across chunk
  * transactions (CS toggling between chunks with no intervening command
  * is fine — proven in the working driver's fill path). */
-void js_display_hw_flush(void)
+/* Flush a sub-rectangle [x0..x0+w-1, y0..y0+h-1] from the PSRAM framebuffer
+ * to the ILI9342C panel using ping-pong DMA halves inside g_dma_buf so CPU
+ * PSRAM read+bswap overlaps with SPI DMA transmission (zero extra internal RAM). */
+void js_display_hw_flush_rect(int x0, int y0, int w, int h)
 {
-    /* Bus handover (SD card) pauses the panel: the ILI9342 keeps showing
-     * the last frame, so skipping the SPI transfer is safe. The framebuffer
-     * stays live, so unmounting resumes from a consistent image. */
     if (!display_ready || !g_fb || !g_dma_buf || !s_bus_active) return;
 
-    set_address_window(0, 0, DISP_W - 1, DISP_H - 1);
-    for (int y = 0; y < DISP_H; y += FLUSH_CHUNK_LINES) {
-        int lines = (DISP_H - y < FLUSH_CHUNK_LINES) ? (DISP_H - y) : FLUSH_CHUNK_LINES;
-        const uint16_t *src = &g_fb[y * DISP_W];
-        size_t px_cnt = (size_t)lines * DISP_W;
-        /* ILI9342C SPI expects big-endian RGB565; byte-swap while filling the
-         * internal-RAM DMA bounce buffer so g_fb remains native host RGB565. */
-        for (size_t i = 0; i < px_cnt; i++) {
-            g_dma_buf[i] = __builtin_bswap16(src[i]);
+    if (x0 < 0) { w += x0; x0 = 0; }
+    if (y0 < 0) { h += y0; y0 = 0; }
+    if (x0 + w > DISP_W) w = DISP_W - x0;
+    if (y0 + h > DISP_H) h = DISP_H - y0;
+    if (w <= 0 || h <= 0) return;
+
+    set_address_window(x0, y0, x0 + w - 1, y0 + h - 1);
+
+    const int half_px = DISP_W * (FLUSH_CHUNK_LINES / 2);
+    uint16_t *bufs[2] = { g_dma_buf, g_dma_buf + half_px };
+    int chunk_lines = half_px / w;
+    if (chunk_lines < 1) chunk_lines = 1;
+    if (chunk_lines > h) chunk_lines = h;
+
+    spi_transaction_t trans[2];
+    int cur = 0;
+    bool in_flight = false;
+
+    for (int row = 0; row < h; row += chunk_lines) {
+        int lines = (h - row < chunk_lines) ? (h - row) : chunk_lines;
+        uint16_t *dst = bufs[cur];
+        for (int ly = 0; ly < lines; ly++) {
+            const uint16_t *src = &g_fb[(y0 + row + ly) * DISP_W + x0];
+            int i = 0;
+            if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
+                const uint32_t *s32 = (const uint32_t *)src;
+                uint32_t *d32 = (uint32_t *)dst;
+                int pairs = w >> 1;
+                for (int p = 0; p < pairs; p++) {
+                    uint32_t v = s32[p];
+                    d32[p] = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+                }
+                i = pairs << 1;
+            }
+            for (; i < w; i++) {
+                dst[i] = __builtin_bswap16(src[i]);
+            }
+            dst += w;
         }
-        push_pixel_data(g_dma_buf, px_cnt);
+
+        if (in_flight) {
+            spi_transaction_t *done = NULL;
+            spi_device_get_trans_result(spi, &done, portMAX_DELAY);
+            in_flight = false;
+        }
+
+        memset(&trans[cur], 0, sizeof(trans[cur]));
+        trans[cur].length = (size_t)lines * (size_t)w * 16;
+        trans[cur].tx_buffer = bufs[cur];
+        gpio_set_level(PIN_NUM_DC, 1);
+        spi_device_queue_trans(spi, &trans[cur], portMAX_DELAY);
+        in_flight = true;
+        cur ^= 1;
     }
+
+    if (in_flight) {
+        spi_transaction_t *done = NULL;
+        spi_device_get_trans_result(spi, &done, portMAX_DELAY);
+    }
+}
+
+void js_display_hw_flush(void)
+{
+    js_display_hw_flush_rect(0, 0, DISP_W, DISP_H);
 }
 
 static inline void fb_set_pixel(int x, int y, uint16_t color)
@@ -719,6 +772,7 @@ void js_display_init(JSContext *ctx)
         JS_CFUNC_DEF("drawImage",     6, js_display_draw_image),
         JS_CFUNC_DEF("blitIndexed",   7, js_display_blit_indexed),
         JS_CFUNC_DEF("flush",         0, js_display_flush),
+        JS_CFUNC_DEF("flushRect",     4, js_display_flush_rect),
     };
     JS_SetPropertyFunctionList(ctx, display_obj, display_funcs, countof(display_funcs));
 
@@ -744,5 +798,17 @@ void js_display_init(JSContext *ctx)
 JSValue js_display_flush(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     js_display_hw_flush();
+    return JS_UNDEFINED;
+}
+
+static JSValue js_display_flush_rect(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int32_t x = 0, y = 0, w = DISP_W, h = DISP_H;
+    if (argc < 4 ||
+        JS_ToInt32(ctx, &x, argv[0]) || JS_ToInt32(ctx, &y, argv[1]) ||
+        JS_ToInt32(ctx, &w, argv[2]) || JS_ToInt32(ctx, &h, argv[3])) {
+        return JS_ThrowTypeError(ctx, "display.flushRect(x, y, w, h)");
+    }
+    js_display_hw_flush_rect(x, y, w, h);
     return JS_UNDEFINED;
 }

@@ -78,6 +78,7 @@ static const struct esp_elfsym s_native_syms[] = {
     ESP_ELFSYM_EXPORT(js_display_width),
     ESP_ELFSYM_EXPORT(js_display_height),
     ESP_ELFSYM_EXPORT(js_display_hw_flush),
+    ESP_ELFSYM_EXPORT(js_display_hw_flush_rect),
     ESP_ELFSYM_EXPORT(js_display_backlight_on),
     ESP_ELFSYM_EXPORT(js_display_bus_release),
     ESP_ELFSYM_EXPORT(js_display_bus_reinit),

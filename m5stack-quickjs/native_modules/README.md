@@ -78,7 +78,8 @@ curl -sS --data-binary @my_module.elf "http://m5fire.local/api/upload?path=lib&n
 | `js_display_framebuffer` | `uint16_t *js_display_framebuffer(void)` — Direct pointer to `320x240` native-endian RGB565 PSRAM framebuffer (`g_fb`) |
 | `js_display_width` | `int js_display_width(void)` — Returns `320` |
 | `js_display_height` | `int js_display_height(void)` — Returns `240` |
-| `js_display_hw_flush` | `void js_display_hw_flush(void)` — Byte-swaps & DMA-flushes `g_fb` to the ILI9342C LCD over SPI |
+| `js_display_hw_flush` | `void js_display_hw_flush(void)` — Byte-swaps (32-bit PSRAM copy) & DMA-flushes `g_fb` to the ILI9342C LCD over SPI |
+| `js_display_hw_flush_rect` | `void js_display_hw_flush_rect(int x, int y, int w, int h)` — Byte-swaps & DMA-flushes only the `[x..x+w-1, y..y+h-1]` rectangle for high-FPS updates |
 | `js_display_backlight_on` | `void js_display_backlight_on(void)` — Enable LCD backlight (GPIO 32) |
 | `js_display_bus_release` | `void js_display_bus_release(void)` — Release SPI2 LCD bus (e.g. before microSD mount) |
 | `js_display_bus_reinit` | `void js_display_bus_reinit(void)` — Re-acquire SPI2 LCD bus after microSD access |
@@ -181,6 +182,8 @@ curl -sS --data-binary @my_module.elf "http://m5fire.local/api/upload?path=lib&n
 | `lib/life.elf` | `life.c` | Conway's Game of Life (`80x60` 4x4 scaled) |
 | `lib/ulab_native.elf` | `ulab_native.c` | Vector math / dot-product / array processing primitives |
 | `lib/hb_car.elf` | `hb_car.c` | HB-R4304 BLE RC Car smooth IMU (`atan2f` + 2-stage low-pass + cubic expo + slew limiter) + direct `js_ble_write_raw` packet engine |
+| `lib/sand.elf` | `sand.c` | Internal-SRAM full-screen `320x240` (`64x48` @ `5x5` px, row-band `flushRect`) two-phase Sand + Water seepage/displacement + IMU 360° gravity + BMM150 iron-filing swirl + side NeoPixels |
+| `lib/fluid.elf` | `fluid.c` | Real-time spatial-hash 2D SPH fluid (`80x60` @ `4x4` metaball surface + foam crests, `fast_inv_sqrt`) with 4 fluid modes, 360° IMU gravity, BMM150 vortex & NeoPixels |
 | `hello_native.elf` | `hello_native.c` | Minimal starter template |
 
 ---
