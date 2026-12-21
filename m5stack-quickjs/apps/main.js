@@ -193,7 +193,6 @@ function handleMenuButtons() {
                 aHoldStart = -1;
                 suppressA = true;
                 openFolder = -1;
-                dirty = true;
                 return;
             }
         } else if (aHoldStart >= 0) {
