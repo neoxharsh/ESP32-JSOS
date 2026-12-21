@@ -33,11 +33,11 @@
 
 static const char *TAG = "js-net";
 
-#define BODY_CAP 16384          /* default max body for net.get/post */
+#define BODY_CAP (256 * 1024)   /* default max body for net.get/post (growable, PSRAM-preferred) */
 #define BYTES_CAP_DEF (512 * 1024)
 #define BYTES_CAP_MAX (1024 * 1024)
 #define TIMEOUT_DEF 5000
-#define TIMEOUT_MAX 20000       /* keep under the 45 s freeze watchdog */
+#define TIMEOUT_MAX 60000       /* keep under the 120 s freeze watchdog */
 
 /* Resolve host -> sockaddr_in (IPv4). Used by tcping. */
 static bool resolve(const char *host, int port, struct sockaddr_in *sa)
@@ -205,7 +205,9 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
             return result;
         }
     } else {
-        int init_cap = (mode == REQ_BYTES) ? 16384 : BODY_CAP;
+        /* Start small and grow on demand (doubling, PSRAM-preferred) so large
+         * JSON bodies work without wasting RAM on every request. */
+        int init_cap = 16384;
         if (init_cap > max_bytes) init_cap = max_bytes;
         hb.buf = heap_caps_malloc((size_t)init_cap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!hb.buf) hb.buf = heap_caps_malloc((size_t)init_cap + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -216,7 +218,7 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
         }
         hb.buf[0] = '\0';
         hb.cap = init_cap;
-        hb.growable = (mode == REQ_BYTES);
+        hb.growable = true;   /* text and bytes both grow up to max_bytes */
     }
 
     esp_http_client_config_t cfg = {
@@ -284,14 +286,16 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     return result;
 }
 
-/* net.get(url, timeoutMs?) -> {ok, status, body, bytes, ms, error} */
+/* net.get(url, timeoutMs?, maxBytes?) -> {ok, status, body, bytes, ms, error} */
 static JSValue js_net_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     const char *url = JS_ToCString(ctx, argv[0]);
     if (!url) return JS_EXCEPTION;
     int timeout_ms = TIMEOUT_DEF;
     if (argc >= 2 && !JS_IsUndefined(argv[1])) JS_ToInt32(ctx, &timeout_ms, argv[1]);
-    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms, REQ_TEXT, BODY_CAP, NULL);
+    int max_bytes = BODY_CAP;
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) JS_ToInt32(ctx, &max_bytes, argv[2]);
+    JSValue r = http_req(ctx, url, "GET", NULL, NULL, timeout_ms, REQ_TEXT, max_bytes, NULL);
     JS_FreeCString(ctx, url);
     return r;
 }
@@ -331,10 +335,10 @@ static JSValue js_net_download(JSContext *ctx, JSValueConst this_val, int argc, 
     return r;
 }
 
-/* net.post(url, body, contentType?, timeoutMs?) -> {ok, status, body, bytes, ms, error} */
+/* net.post(url, body, contentType?, timeoutMs?, maxBytes?) -> {ok, status, body, bytes, ms, error} */
 static JSValue js_net_post(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    if (argc < 2) return JS_ThrowTypeError(ctx, "net.post(url, body, contentType?, timeoutMs?)");
+    if (argc < 2) return JS_ThrowTypeError(ctx, "net.post(url, body, contentType?, timeoutMs?, maxBytes?)");
     const char *url = JS_ToCString(ctx, argv[0]);
     const char *body = JS_ToCString(ctx, argv[1]);
     if (!url || !body) {
@@ -344,8 +348,10 @@ static JSValue js_net_post(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     const char *ct = (argc >= 3 && !JS_IsUndefined(argv[2])) ? JS_ToCString(ctx, argv[2]) : NULL;
     int timeout_ms = TIMEOUT_DEF;
     if (argc >= 4 && !JS_IsUndefined(argv[3])) JS_ToInt32(ctx, &timeout_ms, argv[3]);
+    int max_bytes = BODY_CAP;
+    if (argc >= 5 && !JS_IsUndefined(argv[4])) JS_ToInt32(ctx, &max_bytes, argv[4]);
     JSValue r = http_req(ctx, url, "POST", body, ct ? ct : "application/octet-stream",
-                         timeout_ms, REQ_TEXT, BODY_CAP, NULL);
+                         timeout_ms, REQ_TEXT, max_bytes, NULL);
     JS_FreeCString(ctx, ct);
     JS_FreeCString(ctx, url);
     JS_FreeCString(ctx, body);
@@ -450,10 +456,10 @@ void js_net_init(JSContext *ctx)
     JSValue obj = JS_NewObject(ctx);
 
     static const JSCFunctionListEntry funcs[] = {
-        JS_CFUNC_DEF("get",      2, js_net_get),
+        JS_CFUNC_DEF("get",      3, js_net_get),
         JS_CFUNC_DEF("getBytes", 3, js_net_get_bytes),
         JS_CFUNC_DEF("download", 4, js_net_download),
-        JS_CFUNC_DEF("post",     4, js_net_post),
+        JS_CFUNC_DEF("post",     5, js_net_post),
         JS_CFUNC_DEF("getJSON",  2, js_net_get_json),
         JS_CFUNC_DEF("tcping",   3, js_net_tcping),
     };

@@ -3,7 +3,7 @@
  *
  * Heartbeat is stamped by app_loop() every iteration (~16 ms). A low-priority
  * monitor task reboots the system when the loop has been silent for
- * WD_TIMEOUT_MS. Long legitimate blocking calls (net.get <= 20 s, SD ops,
+ * WD_TIMEOUT_MS. Long legitimate blocking calls (net.get <= 60 s, SD ops,
  * OTA) stay well under the timeout; apps doing something even longer can
  * call watchdog.beat() from JS.
  */
@@ -23,7 +23,7 @@
 
 static const char *TAG = "js-watchdog";
 
-#define WD_TIMEOUT_MS   45000   /* loop silent this long -> reboot */
+#define WD_TIMEOUT_MS   120000  /* loop silent this long -> reboot */
 #define WD_CHECK_MS      5000   /* monitor wake period */
 
 static volatile int64_t s_last_beat_us = 0;   /* 0 = no beat yet */
