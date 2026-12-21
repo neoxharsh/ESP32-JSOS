@@ -286,6 +286,7 @@ void app_loop(void) {
     js_repl_poll();
     js_timer_poll(g_ctx);
     js_service_poll(g_ctx);
+    js_net_poll(g_ctx);   /* deliver completed net.*Async results */
 
     /* Process any pending JS jobs (e.g. promises, async callbacks) */
     JSContext *cur_ctx;

@@ -24,6 +24,10 @@
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
 
 #include "js_net.h"
 
@@ -168,18 +172,37 @@ static esp_err_t http_ev_cb(esp_http_client_event_t *evt)
 
 typedef enum { REQ_TEXT = 0, REQ_BYTES = 1, REQ_FILE = 2 } req_mode_t;
 
-/* Shared HTTP/HTTPS request helper for text, binary ArrayBuffer, and file download. */
-static JSValue http_req(JSContext *ctx, const char *url, const char *method,
-                        const char *body, const char *contentType, int timeout_ms,
-                        req_mode_t mode, int max_bytes, const char *dest_path)
+/* Plain-C result of one request. Owned buffers; no JS context involved, so the
+ * core is safe to run on a worker task (async API). */
+typedef struct {
+    bool  ok;
+    bool  truncated;
+    int   status;
+    int   ms;
+    int   len;
+    char *buf;          /* REQ_TEXT / REQ_BYTES payload, NUL-terminated (owned) */
+    char  path[192];    /* REQ_FILE destination */
+    char  error[80];
+} net_result_t;
+
+static void net_result_free(net_result_t *r)
 {
-    JSValue result = JS_NewObject(ctx);
+    if (r->buf) heap_caps_free(r->buf);
+    r->buf = NULL;
+}
+
+/* Blocking request core shared by the sync and async APIs. */
+static void net_perform(const char *url, const char *method, const char *body,
+                        const char *contentType, int timeout_ms,
+                        req_mode_t mode, int max_bytes, const char *dest_path,
+                        net_result_t *out)
+{
+    memset(out, 0, sizeof(*out));
     int64_t t0 = esp_timer_get_time();
 
     if (!url || (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8))) {
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad url (need http:// or https://)"));
-        return result;
+        snprintf(out->error, sizeof(out->error), "bad url (need http:// or https://)");
+        return;
     }
     if (timeout_ms < 200) timeout_ms = 200;
     if (timeout_ms > TIMEOUT_MAX) timeout_ms = TIMEOUT_MAX;
@@ -192,17 +215,15 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
 
     if (mode == REQ_FILE) {
         if (!dest_path || !dest_path[0]) {
-            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "bad path"));
-            return result;
+            snprintf(out->error, sizeof(out->error), "bad path");
+            return;
         }
         if (dest_path[0] == '/') snprintf(full_path, sizeof(full_path), "%s", dest_path);
         else                     snprintf(full_path, sizeof(full_path), "/storage/%s", dest_path);
         hb.fp = fopen(full_path, "wb");
         if (!hb.fp) {
-            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "cannot open file"));
-            return result;
+            snprintf(out->error, sizeof(out->error), "cannot open file");
+            return;
         }
     } else {
         /* Start small and grow on demand (doubling, PSRAM-preferred) so large
@@ -212,9 +233,8 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
         hb.buf = heap_caps_malloc((size_t)init_cap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!hb.buf) hb.buf = heap_caps_malloc((size_t)init_cap + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (!hb.buf) {
-            JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-            JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "oom"));
-            return result;
+            snprintf(out->error, sizeof(out->error), "oom");
+            return;
         }
         hb.buf[0] = '\0';
         hb.cap = init_cap;
@@ -240,9 +260,8 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     if (!client) {
         if (hb.fp) { fclose(hb.fp); unlink(full_path); }
         if (hb.buf) heap_caps_free(hb.buf);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, "client init failed (OOM?)"));
-        return result;
+        snprintf(out->error, sizeof(out->error), "client init failed (OOM?)");
+        return;
     }
 
     if (method && strcmp(method, "POST") == 0) {
@@ -258,31 +277,61 @@ static JSValue http_req(JSContext *ctx, const char *url, const char *method,
     esp_http_client_cleanup(client);
     if (hb.fp) fclose(hb.fp);
 
-    JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, (int)ms));
+    out->ms = (int)ms;
 
     if (err != ESP_OK || hb.truncated) {
         ESP_LOGW(TAG, "http_req %s failed: %s%s", url, esp_err_to_name(err),
                  hb.truncated ? " (too large/write err)" : "");
         if (mode == REQ_FILE) unlink(full_path);
         if (hb.buf) heap_caps_free(hb.buf);
-        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
-        JS_SetPropertyStr(ctx, result, "error",
-                         JS_NewString(ctx, hb.truncated ? "body exceeds maxBytes" : esp_err_to_name(err)));
-        return result;
+        out->truncated = hb.truncated;
+        snprintf(out->error, sizeof(out->error), "%s",
+                 hb.truncated ? "body exceeds maxBytes" : esp_err_to_name(err));
+        return;
     }
 
+    out->ok = true;
+    out->status = status;
+    out->len = hb.len;
+    if (mode == REQ_FILE) {
+        snprintf(out->path, sizeof(out->path), "%s", full_path);
+    } else {
+        out->buf = hb.buf;          /* ownership moves to the result */
+    }
+}
+
+static JSValue net_result_to_js(JSContext *ctx, const net_result_t *r, req_mode_t mode)
+{
+    JSValue result = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, result, "ms", JS_NewInt32(ctx, r->ms));
+    if (!r->ok) {
+        JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, r->error));
+        return result;
+    }
     JS_SetPropertyStr(ctx, result, "ok", JS_TRUE);
-    JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, status));
-    JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, hb.len));
+    JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, r->status));
+    JS_SetPropertyStr(ctx, result, "bytes", JS_NewInt32(ctx, r->len));
     if (mode == REQ_BYTES) {
         JS_SetPropertyStr(ctx, result, "data",
-                         JS_NewArrayBufferCopy(ctx, (const uint8_t *)hb.buf, (size_t)hb.len));
+                         JS_NewArrayBufferCopy(ctx, (const uint8_t *)r->buf, (size_t)r->len));
     } else if (mode == REQ_FILE) {
-        JS_SetPropertyStr(ctx, result, "path", JS_NewString(ctx, full_path));
+        JS_SetPropertyStr(ctx, result, "path", JS_NewString(ctx, r->path));
     } else {
-        JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, hb.buf, (size_t)hb.len));
+        JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, r->buf, (size_t)r->len));
     }
-    if (hb.buf) heap_caps_free(hb.buf);
+    return result;
+}
+
+/* Shared blocking helper for text, binary ArrayBuffer, and file download. */
+static JSValue http_req(JSContext *ctx, const char *url, const char *method,
+                        const char *body, const char *contentType, int timeout_ms,
+                        req_mode_t mode, int max_bytes, const char *dest_path)
+{
+    net_result_t res;
+    net_perform(url, method, body, contentType, timeout_ms, mode, max_bytes, dest_path, &res);
+    JSValue result = net_result_to_js(ctx, &res, mode);
+    net_result_free(&res);
     return result;
 }
 
@@ -451,6 +500,237 @@ static JSValue js_net_tcping(JSContext *ctx, JSValueConst this_val, int argc, JS
     return result;
 }
 
+/* ------------------------------------------------------------------ */
+/* Async (non-blocking) requests                                       */
+/*                                                                     */
+/* One persistent worker task does the blocking HTTP/TLS I/O; results  */
+/* are handed back to the main loop through js_net_poll(), which runs  */
+/* the JS callback on the QuickJS thread. QuickJS is single-threaded,  */
+/* so the worker never touches a JSValue — it only owns the plain-C    */
+/* request/result structs. While a request is in flight the UI loop,   */
+/* timers and the freeze watchdog keep running.                        */
+/* ------------------------------------------------------------------ */
+
+#define NET_ASYNC_SLOTS 4
+#define NET_ASYNC_STACK 10240
+#define NET_ASYNC_PRIO  4
+
+typedef struct {
+    char *url;
+    char *body;
+    char *ct;
+    char *path;
+    int   timeout_ms;
+    int   max_bytes;
+    req_mode_t mode;
+    JSValue cb;                 /* owned; only touched by the main loop */
+    bool    has_cb;
+    /* written by the worker under s_async_mux, read by js_net_poll */
+    bool    done;
+    net_result_t res;
+} net_async_req_t;
+
+static net_async_req_t *s_async_slots[NET_ASYNC_SLOTS];   /* main-loop only */
+static SemaphoreHandle_t s_async_mux = NULL;
+static QueueHandle_t s_async_q = NULL;
+static bool s_async_started = false;
+
+static void net_async_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        net_async_req_t *r = NULL;
+        if (xQueueReceive(s_async_q, &r, portMAX_DELAY) != pdTRUE || !r) continue;
+        net_result_t res;
+        net_perform(r->url, r->body ? "POST" : "GET", r->body, r->ct,
+                    r->timeout_ms, r->mode, r->max_bytes, r->path, &res);
+        xSemaphoreTake(s_async_mux, portMAX_DELAY);
+        r->res = res;
+        r->done = true;
+        xSemaphoreGive(s_async_mux);
+    }
+}
+
+static bool net_async_start(void)
+{
+    if (s_async_started) return true;
+    if (!s_async_mux) s_async_mux = xSemaphoreCreateMutex();
+    if (!s_async_q) s_async_q = xQueueCreate(NET_ASYNC_SLOTS, sizeof(net_async_req_t *));
+    if (!s_async_mux || !s_async_q) return false;
+    if (xTaskCreate(net_async_task, "net_async", NET_ASYNC_STACK, NULL,
+                    NET_ASYNC_PRIO, NULL) != pdPASS) return false;
+    s_async_started = true;
+    return true;
+}
+
+static char *net_dup_str(const char *s)
+{
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static void net_async_req_free(net_async_req_t *r)
+{
+    free(r->url);
+    free(r->body);
+    free(r->ct);
+    free(r->path);
+    free(r);
+}
+
+/* Shared submit helper for getAsync/postAsync/downloadAsync.
+ * Returns a 1-based request handle, or throws. */
+static JSValue net_async_submit(JSContext *ctx, const char *url, const char *body,
+                                const char *ct, int timeout_ms, int max_bytes,
+                                req_mode_t mode, const char *dest_path,
+                                JSValueConst cb)
+{
+    if (!JS_IsFunction(ctx, cb))
+        return JS_ThrowTypeError(ctx, "callback must be a function");
+    if (!net_async_start())
+        return JS_ThrowInternalError(ctx, "async worker unavailable");
+
+    int slot = -1;
+    for (int i = 0; i < NET_ASYNC_SLOTS; i++) {
+        if (!s_async_slots[i]) { slot = i; break; }
+    }
+    if (slot < 0)
+        return JS_ThrowRangeError(ctx, "too many in-flight net requests (max 4)");
+
+    net_async_req_t *r = calloc(1, sizeof(*r));
+    if (!r) return JS_ThrowOutOfMemory(ctx);
+    r->url = net_dup_str(url);
+    r->body = net_dup_str(body);
+    r->ct = net_dup_str(ct);
+    r->path = net_dup_str(dest_path);
+    r->timeout_ms = timeout_ms;
+    r->max_bytes = max_bytes;
+    r->mode = mode;
+    r->cb = JS_DupValue(ctx, cb);
+    r->has_cb = true;
+    if (!r->url || (body && !r->body) || (dest_path && !r->path)) {
+        JS_FreeValue(ctx, r->cb);
+        net_async_req_free(r);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+
+    s_async_slots[slot] = r;
+    if (xQueueSend(s_async_q, &r, 0) != pdTRUE) {
+        s_async_slots[slot] = NULL;
+        JS_FreeValue(ctx, r->cb);
+        net_async_req_free(r);
+        return JS_ThrowInternalError(ctx, "async queue full");
+    }
+    return JS_NewInt32(ctx, slot + 1);   /* request handle (1-based) */
+}
+
+/* net.getAsync(url, cb, timeoutMs?, maxBytes?) -> handle */
+static JSValue js_net_get_async(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 2) return JS_ThrowTypeError(ctx, "net.getAsync(url, cb, timeoutMs?, maxBytes?)");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    if (!url) return JS_EXCEPTION;
+    int timeout_ms = 30000;
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) JS_ToInt32(ctx, &timeout_ms, argv[2]);
+    int max_bytes = BODY_CAP;
+    if (argc >= 4 && !JS_IsUndefined(argv[3])) JS_ToInt32(ctx, &max_bytes, argv[3]);
+    JSValue r = net_async_submit(ctx, url, NULL, NULL, timeout_ms, max_bytes,
+                                 REQ_TEXT, NULL, argv[1]);
+    JS_FreeCString(ctx, url);
+    return r;
+}
+
+/* net.postAsync(url, body, cb, contentType?, timeoutMs?, maxBytes?) -> handle */
+static JSValue js_net_post_async(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 3)
+        return JS_ThrowTypeError(ctx, "net.postAsync(url, body, cb, contentType?, timeoutMs?, maxBytes?)");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    const char *body = JS_ToCString(ctx, argv[1]);
+    const char *ct = (argc >= 4 && !JS_IsUndefined(argv[3])) ? JS_ToCString(ctx, argv[3]) : NULL;
+    int timeout_ms = 30000;
+    if (argc >= 5 && !JS_IsUndefined(argv[4])) JS_ToInt32(ctx, &timeout_ms, argv[4]);
+    int max_bytes = BODY_CAP;
+    if (argc >= 6 && !JS_IsUndefined(argv[5])) JS_ToInt32(ctx, &max_bytes, argv[5]);
+    JSValue r;
+    if (!url || !body) {
+        if (url) JS_FreeCString(ctx, url);
+        if (body) JS_FreeCString(ctx, body);
+        if (ct) JS_FreeCString(ctx, ct);
+        return JS_EXCEPTION;
+    }
+    r = net_async_submit(ctx, url, body,
+                         ct ? ct : "application/octet-stream",
+                         timeout_ms, max_bytes, REQ_TEXT, NULL, argv[2]);
+    if (ct) JS_FreeCString(ctx, ct);
+    JS_FreeCString(ctx, url);
+    JS_FreeCString(ctx, body);
+    return r;
+}
+
+/* net.downloadAsync(url, path, cb, timeoutMs?, maxBytes?) -> handle */
+static JSValue js_net_download_async(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 3)
+        return JS_ThrowTypeError(ctx, "net.downloadAsync(url, path, cb, timeoutMs?, maxBytes?)");
+    const char *url = JS_ToCString(ctx, argv[0]);
+    const char *path = JS_ToCString(ctx, argv[1]);
+    if (!url || !path) {
+        if (url) JS_FreeCString(ctx, url);
+        if (path) JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+    int timeout_ms = 30000;
+    if (argc >= 4 && !JS_IsUndefined(argv[3])) JS_ToInt32(ctx, &timeout_ms, argv[3]);
+    int max_bytes = BYTES_CAP_DEF;
+    if (argc >= 5 && !JS_IsUndefined(argv[4])) JS_ToInt32(ctx, &max_bytes, argv[4]);
+    JSValue r = net_async_submit(ctx, url, NULL, NULL, timeout_ms, max_bytes,
+                                 REQ_FILE, path, argv[2]);
+    JS_FreeCString(ctx, url);
+    JS_FreeCString(ctx, path);
+    return r;
+}
+
+/* Drain completed async requests and invoke their JS callbacks.
+ * Called from app_loop() on the QuickJS/main task every frame. */
+void js_net_poll(JSContext *ctx)
+{
+    if (!ctx || !s_async_started) return;
+    for (int i = 0; i < NET_ASYNC_SLOTS; i++) {
+        net_async_req_t *r = s_async_slots[i];
+        if (!r) continue;
+        bool done = false;
+        xSemaphoreTake(s_async_mux, portMAX_DELAY);
+        if (r->done) done = true;
+        xSemaphoreGive(s_async_mux);
+        if (!done) continue;
+
+        s_async_slots[i] = NULL;              /* slot table is main-loop only */
+        JSValue arg = net_result_to_js(ctx, &r->res, r->mode);
+        net_result_free(&r->res);
+        JSValue cb = r->cb;
+        bool has_cb = r->has_cb;
+        net_async_req_free(r);
+
+        if (has_cb && JS_IsFunction(ctx, cb)) {
+            JSValue ret = JS_Call(ctx, cb, JS_UNDEFINED, 1, &arg);
+            if (JS_IsException(ret)) {
+                JSValue e = JS_GetException(ctx);
+                const char *s = JS_ToCString(ctx, e);
+                ESP_LOGE(TAG, "async callback threw: %s", s ? s : "exception");
+                if (s) JS_FreeCString(ctx, s);
+                JS_FreeValue(ctx, e);
+            }
+            JS_FreeValue(ctx, ret);
+        }
+        JS_FreeValue(ctx, cb);
+        JS_FreeValue(ctx, arg);
+    }
+}
+
 void js_net_init(JSContext *ctx)
 {
     JSValue obj = JS_NewObject(ctx);
@@ -462,6 +742,9 @@ void js_net_init(JSContext *ctx)
         JS_CFUNC_DEF("post",     5, js_net_post),
         JS_CFUNC_DEF("getJSON",  2, js_net_get_json),
         JS_CFUNC_DEF("tcping",   3, js_net_tcping),
+        JS_CFUNC_DEF("getAsync",      4, js_net_get_async),
+        JS_CFUNC_DEF("postAsync",     6, js_net_post_async),
+        JS_CFUNC_DEF("downloadAsync", 5, js_net_download_async),
     };
     JS_SetPropertyFunctionList(ctx, obj, funcs, countof(funcs));
 

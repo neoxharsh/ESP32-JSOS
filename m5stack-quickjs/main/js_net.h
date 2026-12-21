@@ -17,4 +17,14 @@
 
 void js_net_init(JSContext *ctx);
 
+/* Async (non-blocking) API — the blocking HTTP/TLS work runs on a worker
+ * task; js_net_poll() (called from app_loop on the main/QuickJS task) drains
+ * completed requests and invokes the JS callback with the same result object
+ * the sync calls return. The UI loop, timers and watchdog keep running.
+ *   net.getAsync(url, cb, timeoutMs?, maxBytes?)                -> handle
+ *   net.postAsync(url, body, cb, contentType?, timeoutMs?, maxBytes?) -> handle
+ *   net.downloadAsync(url, path, cb, timeoutMs?, maxBytes?)     -> handle
+ * cb(result) runs on the main loop; at most 4 requests in flight. */
+void js_net_poll(JSContext *ctx);
+
 #endif /* JS_NET_H */
