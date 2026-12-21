@@ -412,6 +412,11 @@ spi.close();
 | `wifi.ip()` | Current STA IPv4 string (or `""` if offline). |
 | `wifi.saveConfig(ssid, pass?, tz?)` | Save STA credentials to `/storage/wifi.json` and NVS `"wifi_cfg"`; returns `bool`. |
 | `wifi.loadConfig()` | Returns `{ ssid, tz, hasPass }` or `null`. |
+| `csi.start(probeHz?)` | Enable 52-subcarrier Wi-Fi CSI capture + optional gateway ICMP probe (`probeHz` def `25`, `0..50`). |
+| `csi.stop()` | Stop CSI capture + gateway probe task; returns `true`. |
+| `csi.active()` | `true` while CSI capture is active. |
+| `csi.stats()` | Returns `{ active, count, rateHz, rssi, channel, hasTargetMac }`. |
+| `csi.readAmps()` | Pop oldest unread normalized 52-subcarrier float array (`null` if queue empty). |
 
 Example:
 ```javascript
@@ -705,6 +710,7 @@ M5OS supports loading compiled Xtensa `.elf` modules from `/storage/` at runtime
 - **Native IMU + Mag Falling Sand + Water (`js_display.c`, `native_modules/sand.c`, `lib/sand.elf`, `apps/visuals/sand.js`):** Added `display.flushRect(x, y, w, h)` / `js_display_hw_flush_rect(...)` and 32-bit PSRAM copy + double-buffered ping-pong `spi_device_queue_trans` DMA (`36.2 ms` full / `21.7 ms` half), paired with an internal-SRAM full-screen `320x240` (`64x48` grid @ `5x5`, up to `1,250` particles) two-phase Sand + Water + Magnetometer simulator: `Btn A` pours heavy sand (sinks & displaces water upward, darkens when soaked), `Btn C` pours fluid water (levels rapidly, fills air voids underneath sand, seeps into dry sand), `tap B` resets & tares magnet, plus row-band dirty flushes and sand/water-blended side NeoPixels.
 - **Native 2D SPH Fluid Simulator (`native_modules/fluid.c`, `lib/fluid.elf`, `apps/visuals/fluid.js`):** Spatial-hashed double-density relaxation SPH (`260..440` particles, fast inverse square root, internal-SRAM `.bss` `34.5 KB`) rendered as a smoothed `80x60` (`4x4` px) free-surface metaball fluid with wave-crest foam highlights across `320x240`, driven by `360°` IMU gravity, BMM150 swirl, row-band dirty `flushRect`, side NeoPixels, and 4 fluid modes (`Water`, `Lava`, `Plasma`, `Mercury`).
 - **Hardware Field Tools & Spectrum Analyzer (`js_wifi.c`, `native_modules/spectrum.c`, `apps/hardware/*`):** Added `channel` + `bssid` to `wifi.scanResults()` and `channel` to `wifi.status()`, plus 5 hardware workbench apps: **Audio Spectrum Analyzer** (`lib/spectrum.elf`, `apps/hardware/spectrum.js`: 128-pt Radix-2 FFT @ 8 kHz + Bars / Scope+FFT / Waterfall + NeoPixel VU), **Bubble Level** (`apps/hardware/level.js`: dual vials + 2D bullseye + saved tare), **Compass + Magnet Finder** (`apps/hardware/compass.js`: tilt-compensated BMM150 + figure-8 spin calibration + µT detector), **Wi-Fi Channel & Walk Analyzer** (`apps/hardware/wifimeter.js`: Ch 1–13 congestion curves + target walk meter), and **BLE Proximity Radar** (`apps/hardware/blefinder.js`: live device list + Hot/Cold beacon tracker).
+- **Wi-Fi CSI Human / Motion Detector (`js_csi.c`, `native_modules/wifi_human.c`, `apps/hardware/human.js`):** Enabled `CONFIG_ESP_WIFI_CSI_ENABLED=y`, added `csi` JS & native C API (`js_csi_*_raw`: LLTF 52-subcarrier BSSID-locked ring + optional 25 Hz gateway ICMP probe + RMS AGC normalization), and built `lib/wifi_human.elf` (`10.2 KB`) + `apps/hardware/human.js` featuring calibrated empty-room baseline, sensitivity control, subcarrier/motion graph, CSI waterfall heatmap, NeoPixel alert bars, and optional speaker alert chime.
 
 ### Pending Roadmap
 Tracked in [`SESSION_HANDOFF.md`](SESSION_HANDOFF.md) (Roadmap #4, #7, #8 UX/visuals/DSP and #11–#16, plus `js_audio.c` WAV recorder pacing fix).

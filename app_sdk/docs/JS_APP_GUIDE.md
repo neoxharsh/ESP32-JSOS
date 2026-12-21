@@ -112,6 +112,7 @@ Fire physical LED index layout: **Right bar (`0..4` top→bottom or bottom→top
 ### `wifi`, `net`, `mqtt`, `ble`, `time`
 - `wifi.startScan()` / `wifi.scanBusy()` / `wifi.scanResults()` → `[{ ssid, rssi, auth, channel, bssid }]`
 - `wifi.connect(ssid, pass?)` / `wifi.disconnect()` / `wifi.status()` → `{ state, ssid, ip, rssi, channel }` / `wifi.ip()` / `wifi.saveConfig(ssid, pass?, tz?)` / `wifi.loadConfig()`
+- `csi.start(probeHz?)` / `csi.stop()` / `csi.active()` / `csi.stats()` → `{ active, count, rateHz, rssi, channel, hasTargetMac }` / `csi.readAmps()` → `[52 floats]` | `null`
 - `net.get(url, ms?)` / `net.getJSON(url, ms?)` / `net.getBytes(url, ms?, maxBytes?)` / `net.download(url, path, ms?, max?)` / `net.post(url, body, type?, ms?)` / `net.tcping(host, port?, ms?)`
 - `mqtt.setup(broker, port?, clientId?, user?, pass?)` / `status()` / `subscribe(topic, qos?)` / `unsubscribe(topic)` / `publish(topic, payload, retain?)` / `poll()` / `stop()`
 - `ble.init()` / `ble.ready()` / `ble.startScan(ms?)` / `ble.scanBusy()` / `ble.stopScan()` / `ble.scanResults()` → `[{ address, addrType, rssi, name }]` / `ble.connect(addr, type?)` / `ble.disconnect()` / `ble.status()` / `ble.characteristics()` / `ble.write(uuid, data, noResp?)` / `ble.read(uuid)` / `ble.readResult()` / `ble.subscribe(uuid)` / `ble.notifications()`

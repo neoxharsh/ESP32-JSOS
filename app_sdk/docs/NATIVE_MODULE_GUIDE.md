@@ -56,7 +56,7 @@ JSValue js_init_module(JSContext *ctx)
 }
 ```
 
-> **Important:** Use `JS_SetPropertyStr(ctx, mod, "fn", JS_NewCFunction(...))` cleanly rather than `JS_SetPropertyFunctionList` (not exported). See `symbols/exported_symbols.txt` for all 182 exported QuickJS, C hardware, libc, lwIP, and math symbols.
+> **Important:** Use `JS_SetPropertyStr(ctx, mod, "fn", JS_NewCFunction(...))` cleanly rather than `JS_SetPropertyFunctionList` (not exported). See `symbols/exported_symbols.txt` for all 187 exported QuickJS, C hardware, libc, lwIP, and math symbols.
 
 ---
 
@@ -76,6 +76,7 @@ Include only the headers you need (e.g. `#include "js_display.h"`):
 | `js_ble.h` | `bool js_ble_connected(void)`, `bool js_ble_gatt_ready(void)`, `int js_ble_write_raw(const char *uuid, const uint8_t *data, size_t len, bool no_resp)` |
 | `js_power.h` | `int js_power_battery_level(void)`, `bool js_power_charging(void)` |
 | `js_wifi.h` | `bool js_wifi_connect_now(ssid, pass)`, `void js_wifi_sta_info(...)`, `const char *js_wifi_get_ip(void)` |
+| `js_csi.h` | `js_csi_start_raw(probe_hz)`, `js_csi_stop_raw()`, `js_csi_is_active_raw()`, `js_csi_count_raw()`, `js_csi_pop_amps_raw(...)` |
 | `js_crypto.h` / `js_settings.h` / `js_timer.h` / `js_service.h` / `js_watchdog.h` | `js_watchdog_beat()`, `js_settings_get_*()`, `js_timer_*()`, `js_service_*()`, `js_mem_info()` |
 | `esp_timer.h` | `int64_t esp_timer_get_time(void)` (microseconds since boot) |
 | Math (`<math.h>`) | Single-precision only: `sinf`, `cosf`, `tanf`, `atan2f`, `sqrtf`, `fabsf`, `roundf`, `floorf`, `ceilf`, `powf`, `logf`, `expf` |

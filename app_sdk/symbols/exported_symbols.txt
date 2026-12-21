@@ -180,3 +180,8 @@ lwip_htons
 lwip_htonl
 ip4addr_ntoa
 ets_printf
+js_csi_start_raw
+js_csi_stop_raw
+js_csi_is_active_raw
+js_csi_count_raw
+js_csi_pop_amps_raw

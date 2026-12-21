@@ -12,3 +12,6 @@
 *~
 # Stray build dir from a mistyped idf.py invocation
 m5stack-quickjs/115200/
+
+# ESP-IDF build output
+build/

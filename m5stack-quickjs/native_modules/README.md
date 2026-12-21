@@ -136,6 +136,7 @@ curl -sS --data-binary @my_module.elf "http://m5fire.local/api/upload?path=lib&n
 | `js_wifi_connect_now` | `bool js_wifi_connect_now(const char *ssid, const char *pass)` — Trigger STA Wi-Fi connection |
 | `js_wifi_sta_info` | `void js_wifi_sta_info(const char **state, char *ip, size_t ipsz, int *rssi)` — Query STA state, IPv4, and RSSI |
 | `js_wifi_get_ip` | `const char *js_wifi_get_ip(void)` — Current STA IPv4 string |
+| `js_csi_start_raw`, `js_csi_stop_raw`, `js_csi_is_active_raw`, `js_csi_count_raw`, `js_csi_pop_amps_raw` | Wi-Fi CSI capture control + normalized 52-subcarrier LLTF ring pop (`include/js_csi.h`) |
 | `js_mdns_update_ip` | `void js_mdns_update_ip(const char *ip)` — Update advertised mDNS IPv4 address |
 | `js_time_set_tz_minutes` | `void js_time_set_tz_minutes(int min)` — Apply UTC offset in minutes |
 | `js_time_sync_core` | `bool js_time_sync_core(const char *server, int timeout_ms, time_t *out_epoch)` — Blocking SNTP sync |
@@ -185,6 +186,7 @@ curl -sS --data-binary @my_module.elf "http://m5fire.local/api/upload?path=lib&n
 | `lib/sand.elf` | `sand.c` | Internal-SRAM full-screen `320x240` (`64x48` @ `5x5` px, row-band `flushRect`) two-phase Sand + Water seepage/displacement + IMU 360° gravity + BMM150 iron-filing swirl + side NeoPixels |
 | `lib/fluid.elf` | `fluid.c` | Real-time spatial-hash 2D SPH fluid (`80x60` @ `4x4` metaball surface + foam crests, `fast_inv_sqrt`) with 4 fluid modes, 360° IMU gravity, BMM150 vortex & NeoPixels |
 | `lib/spectrum.elf` | `spectrum.c` | Real-time 128-pt Radix-2 FFT audio spectrum (`8000 Hz` ADC1 capture via `js_audio_mic_read_raw`), Bars / Scope+FFT / Waterfall rendering + NeoPixel VU |
+| `lib/wifi_human.elf` | `wifi_human.c` | Wi-Fi CSI 52-subcarrier human/motion detector (`js_csi_pop_amps_raw`) with motion graph, waterfall heatmap & NeoPixel radar |
 | `hello_native.elf` | `hello_native.c` | Minimal starter template |
 
 ---

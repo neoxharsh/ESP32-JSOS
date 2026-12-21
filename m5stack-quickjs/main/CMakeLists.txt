@@ -21,6 +21,7 @@ idf_component_register(
          "js_power.c"
          "js_time.c"
          "js_wifi.c"
+         "js_csi.c"
          "js_net.c"
          "js_ble.c"
          # Dec 12 feature batch

@@ -106,3 +106,6 @@ CONFIG_ELF_LOADER_ESPIDF_SYMBOLS=y
 
 # Allow QuickJS main/repl loop on CPU0 without triggering IDLE0 task_wdt
 CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+
+# Enable Wi-Fi Channel State Information (CSI) for motion/presence sensing
+CONFIG_ESP_WIFI_CSI_ENABLED=y

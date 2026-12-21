@@ -21,6 +21,21 @@ var appLoop = null;
 var holdStart = -1;
 var lastError = "";
 var suppressB = false;
+var battStat = { ok: false, level: -1, charging: false, full: false };
+var lastBattPoll = -9999;
+
+function refreshBattery(force) {
+    var now = m5stack.millis();
+    if (!force && (now - lastBattPoll) < 3000) return;
+    lastBattPoll = now;
+    try {
+        var p = power.status();
+        if (p && p.ok) battStat = p;
+        else battStat.ok = false;
+    } catch (e) {
+        battStat.ok = false;
+    }
+}
 
 function stripJs(name) {
     return name.slice(-3).toLowerCase() === ".js" ? name.slice(0, -3) : name;
@@ -100,6 +115,7 @@ function backToMenu() {
     holdStart = -1;
     suppressB = true;
     scanFolders();
+    refreshBattery(true);
 }
 
 function shellLoop() {
@@ -245,6 +261,35 @@ function clipText(s, maxChars) {
     return s.substring(0, maxChars - 2) + "..";
 }
 
+function drawHeaderBattery() {
+    refreshBattery(false);
+    var bx = 283, by = 7, bw = 22, bh = 10;
+    var ok = battStat && battStat.ok && battStat.level >= 0;
+    var lvl = ok ? battStat.level : 0;
+    var chg = ok && battStat.charging;
+    var fillCol = !ok ? 0x528A : (lvl > 50 ? 0x07E0 : (lvl > 25 ? 0xFFE0 : 0xF800));
+    var frameCol = chg ? 0x07FF : 0x7BEF;
+    var pctStr = ok ? (lvl + "%") : "--%";
+    var pctCol = chg ? 0x07FF : (ok ? fillCol : 0x7BEF);
+
+    display.setText(280 - pctStr.length * 5, 9, pctStr, pctCol);
+    display.drawLine(bx, by, bx + bw - 1, by, frameCol);
+    display.drawLine(bx, by + bh - 1, bx + bw - 1, by + bh - 1, frameCol);
+    display.drawLine(bx, by, bx, by + bh - 1, frameCol);
+    display.drawLine(bx + bw - 1, by, bx + bw - 1, by + bh - 1, frameCol);
+    display.fillRect(bx + bw, by + 3, 2, 4, frameCol);
+
+    if (ok) {
+        var fw = Math.round((lvl * (bw - 4)) / 100);
+        if (fw > 0) display.fillRect(bx + 2, by + 2, fw, bh - 4, fillCol);
+        if (chg && !battStat.full) {
+            // Subtle white '+' indicator inside the battery bar while charging
+            display.fillRect(bx + 9, by + 4, 4, 2, 0xFFFF);
+            display.fillRect(bx + 10, by + 3, 2, 4, 0xFFFF);
+        }
+    }
+}
+
 function drawMenu() {
     display.clear(0x0000);
     display.setTextSize(1);
@@ -254,8 +299,9 @@ function drawMenu() {
     var title = (openFolder < 0)
         ? "M5OS - /storage/apps"
         : ("M5OS / " + folders[openFolder].name);
-    display.setText(10, 9, clipText(title, 38), 0x07FF);
-    display.setText(display.width - 10 - clockStr.length * 5, 9, clockStr, 0xFFE0);
+    display.setText(10, 9, clipText(title, 26), 0x07FF);
+    display.setText(252 - clockStr.length * 5, 9, clockStr, 0xFFE0);
+    drawHeaderBattery();
     display.drawLine(6, 23, display.width - 7, 23, 0x07FF);
 
     if (folders.length === 0) {

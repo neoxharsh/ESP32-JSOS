@@ -13,7 +13,7 @@ app_sdk/
 ├── include/                     # Self-contained C headers (QuickJS + all js_*.h + esp_err/timer)
 ├── lib/                         # Precompiled native .elf modules & ES6 JS libraries for /storage/lib/
 ├── symbols/
-│   └── exported_symbols.txt     # Exact 182 symbols exported by the firmware's ELF loader
+│   └── exported_symbols.txt     # Exact 187 symbols exported by the firmware's ELF loader
 ├── scripts/
 │   ├── build_native.sh          # Standalone compiler + size check + symbol audit
 │   └── deploy.sh                # HTTP uploader + optional reboot & hot-run helper

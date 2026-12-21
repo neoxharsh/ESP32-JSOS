@@ -34,6 +34,7 @@
 #include "js_power.h"
 #include "js_time.h"
 #include "js_wifi.h"
+#include "js_csi.h"
 #include "js_net.h"
 #include "js_ble.h"
 /* Dec 12 feature batch */
@@ -109,6 +110,7 @@ static void init_quickjs(void) {
     js_power_init(g_ctx);
     js_time_init(g_ctx);
     js_wifi_init(g_ctx);
+    js_csi_init(g_ctx);
     js_net_init(g_ctx);
     js_ble_init(g_ctx);
     /* Dec 12 feature batch */

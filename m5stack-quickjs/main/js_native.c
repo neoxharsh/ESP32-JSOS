@@ -22,6 +22,7 @@
 #include "js_timer.h"
 #include "js_watchdog.h"
 #include "js_wifi.h"
+#include "js_csi.h"
 
 #include <math.h>
 #include <string.h>
@@ -116,10 +117,15 @@ static const struct esp_elfsym s_native_syms[] = {
     ESP_ELFSYM_EXPORT(js_ble_gatt_ready),
     ESP_ELFSYM_EXPORT(js_ble_write_raw),
 
-    /* Wi-Fi / mDNS / Time / Settings */
+    /* Wi-Fi / CSI / mDNS / Time / Settings */
     ESP_ELFSYM_EXPORT(js_wifi_connect_now),
     ESP_ELFSYM_EXPORT(js_wifi_sta_info),
     ESP_ELFSYM_EXPORT(js_wifi_get_ip),
+    ESP_ELFSYM_EXPORT(js_csi_start_raw),
+    ESP_ELFSYM_EXPORT(js_csi_stop_raw),
+    ESP_ELFSYM_EXPORT(js_csi_is_active_raw),
+    ESP_ELFSYM_EXPORT(js_csi_count_raw),
+    ESP_ELFSYM_EXPORT(js_csi_pop_amps_raw),
     ESP_ELFSYM_EXPORT(js_mdns_update_ip),
     ESP_ELFSYM_EXPORT(js_time_set_tz_minutes),
     ESP_ELFSYM_EXPORT(js_time_sync_core),
